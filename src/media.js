@@ -17,6 +17,7 @@ class Media extends EventEmitter {
   }
 
   async answer(offerSdp) {
+    this.offerSummary = offerSdp.split(/\r?\n/).filter(l => /^(m=audio|a=rtpmap|a=ssrc:\d+ cname|a=ice-lite|a=setup|a=group)/.test(l)).join(' | ');
     const pc = new RTCPeerConnection({ codecs: { audio: [usePCMU(), usePCMA()], video: [] }, iceServers: this.iceServers });
     this.pc = pc;
     this.track = new MediaStreamTrack({ kind: 'audio' });
@@ -29,6 +30,7 @@ class Media extends EventEmitter {
     await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
     for (const t of pc.getTransceivers()) if (t.kind === 'audio' && !t._marked) this._wire(t);
     await pc.setLocalDescription(await pc.createAnswer());
+    this._tapRaw();
     await this._gathered();
     const sdp = pc.localDescription.sdp;
     const pt = Number((sdp.match(/^m=audio \d+ [^ ]+ (\d+)/m) || [])[1]);
@@ -44,12 +46,24 @@ class Media extends EventEmitter {
     t._marked = true;
     t.direction = 'sendrecv';
     t.sender.replaceTrack(this.track);
-    t.onTrack.subscribe(remote => {
-      remote.onReceiveRtp.subscribe(rtp => {
-        if (rtp.header.payloadType === 0 || rtp.header.payloadType === 8) this.emit('audio', rtp.payload);
-        else if (rtp.header.payloadType >= 96 && rtp.payload.length === 4) this._dtmf(rtp); // RFC 4733 telephone-event
+  }
+
+  // Read every decrypted RTP packet straight from the transport. werift's router drops
+  // packets whose SSRC doesn't match the SDP, which media servers like Asterisk can do.
+  _tapRaw() {
+    this.stats = { rx: 0, rxByPt: {}, rxSsrcs: new Set(), tx: 0 };
+    for (const dt of this.pc.dtlsTransports) {
+      if (dt._markTapped) continue;
+      dt._markTapped = true;
+      dt.onRtp.subscribe(rtp => {
+        const pt = rtp.header.payloadType;
+        this.stats.rx++;
+        this.stats.rxByPt[pt] = (this.stats.rxByPt[pt] || 0) + 1;
+        this.stats.rxSsrcs.add(rtp.header.ssrc);
+        if (pt === 0 || pt === 8) this.emit('audio', rtp.payload);
+        else if (pt >= 96 && rtp.payload.length === 4) this._dtmf(rtp); // RFC 4733 telephone-event
       });
-    });
+    }
   }
 
   _dtmf(rtp) {
@@ -104,7 +118,7 @@ class Media extends EventEmitter {
     this.seq = (this.seq + 1) & 0xffff;
     this.ts = (this.ts + FRAME) >>> 0;
     const header = new RtpHeader({ payloadType: this.payloadType, sequenceNumber: this.seq, timestamp: this.ts, ssrc: this.ssrc, marker });
-    try { this.track.writeRtp(new RtpPacket(header, payload)); } catch (e) {}
+    try { this.track.writeRtp(new RtpPacket(header, payload)); if (this.stats) this.stats.tx++; } catch (e) {}
   }
 
   async close() {

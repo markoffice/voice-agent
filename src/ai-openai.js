@@ -59,6 +59,9 @@ class OpenAIRealtime extends EventEmitter {
       }
       case 'response.done':
         return this.emit('responseDone');
+      case 'session.updated':
+        if (!this._loggedSession) { this._loggedSession = true; const a = e.session && e.session.audio; this.log.info(`[ai] session ok: in=${a && a.input && a.input.format && a.input.format.type} out=${a && a.output && a.output.format && a.output.format.type} vad=${a && a.input && a.input.turn_detection && a.input.turn_detection.type}`); }
+        return;
       case 'error':
         return this.log.error('[ai] error', JSON.stringify(e.error || e));
     }

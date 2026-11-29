@@ -83,12 +83,24 @@ async function handleCall(call, ua) {
   ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions, greeting, codec: media.codec, tools, transcribeModel: cfg.transcribeModel, log });
   ai.connect();
   call.answer(sdp);
+  log.info(`[media] offer: ${media.offerSummary}`);
+  log.info(`[media] using ${media.codec.toUpperCase()}`);
+  const aiStats = { speech: 0, heard: 0, said: 0 };
+  const statTimer = setInterval(() => {
+    const st = media.stats || {};
+    log.info(`[stats] audio from caller: ${st.rx || 0} packets ${JSON.stringify(st.rxByPt || {})} ssrc=${st.rxSsrcs ? st.rxSsrcs.size : 0} | audio to caller: ${st.tx || 0} | AI: caller-speech=${aiStats.speech} heard=${aiStats.heard} said=${aiStats.said}`);
+  }, 5000);
 
   let busy = false;
   media.on('audio', p => ai.sendAudio(p));
   ai.on('audio', b => media.play(b));
-  ai.on('interrupt', () => media.clear());
-  ai.on('transcript', t => rec.transcript.push({ ...t, at: Math.round((Date.now() - started) / 1000) }));
+  ai.on('interrupt', () => { aiStats.speech++; media.clear(); });
+  ai.on('transcript', t => {
+    rec.transcript.push({ ...t, at: Math.round((Date.now() - started) / 1000) });
+    if (t.role === 'caller') aiStats.heard++; else aiStats.said++;
+    if (env('LOG_TRANSCRIPT', '1') === '1') log.info(`[${t.role === 'caller' ? 'caller' : 'agent'}] ${t.text}`);
+  });
+  ai.on('ready', () => log.info('[ai] connected'));
   ai.on('tool', async ({ name, callId, args }) => {
     if (name === 'save_details') { rec.details = { ...(rec.details || {}), ...args }; return ai.toolResult(callId, { ok: true }); }
     if (busy) return ai.toolResult(callId, { ok: false }, false);
@@ -109,7 +121,7 @@ async function handleCall(call, ua) {
 
   const limit = setTimeout(() => { rec.endReason = 'time_limit'; call.hangup(); }, cfg.maxCallSec * 1000);
   call.on('ended', async reason => {
-    clearTimeout(limit);
+    clearTimeout(limit); clearInterval(statTimer);
     ai.close(); await media.close();
     rec.endReason ||= reason;
     rec.endedAt = new Date().toISOString();
