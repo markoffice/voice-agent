@@ -1,0 +1,19 @@
+{
+  "name": "mark-voice-agent",
+  "version": "0.1.0",
+  "description": "MARK Automations - AI voice agent on a Yemot SIP account",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "https-proxy-agent": "^9.1.0",
+    "werift": "^0.29.1",
+    "ws": "^8.23.1"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}
