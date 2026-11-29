@@ -133,6 +133,8 @@ class SipUA extends EventEmitter {
   }
 
   _onMessage(msg) {
+    if (msg.method && msg.method !== 'OPTIONS') this.log.info(`[sip] <- ${msg.method} cseq=${msg.cseq.n}${msg.body ? ' (with SDP)' : ''}`);
+    if (msg.status && msg.cseq.method !== 'REGISTER') this.log.info(`[sip] <- ${msg.status} ${msg.reason} for ${msg.cseq.method}`);
     if (msg.status) return this._onResponse(msg);
     const callId = msg.h('call-id');
     switch (msg.method) {
