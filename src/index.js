@@ -4,6 +4,7 @@ const https = require('https');
 const { resolveLink, proxyAgent } = require('./yemot');
 const { SipUA } = require('./sip');
 const { Media } = require('./media');
+const { RtpMedia } = require('./rtp-media');
 const { OpenAIRealtime } = require('./ai-openai');
 
 const env = (k, d = '') => (process.env[k] ?? d).toString();
@@ -74,7 +75,9 @@ async function handleCall(call, ua) {
   if (ua.calls.size > cfg.maxCalls) return call.reject(486, 'Busy Here');
   call.ringing();
 
-  const media = new Media({ log });
+  const media = ua.transport === 'udp'
+    ? new RtpMedia({ publicIp: ua.publicIp, portMin: Number(env('RTP_PORT_MIN', '40000')), portMax: Number(env('RTP_PORT_MAX', '40199')), log })
+    : new Media({ log });
   let ai, sdp;
   try { sdp = await media.answer(call.invite.body); }
   catch (e) { log.error('[call] media failed', e.message); await media.close(); return call.reject(488, 'Not Acceptable Here'); }
@@ -134,15 +137,20 @@ async function handleCall(call, ua) {
 async function main() {
   if (!cfg.openaiKey) throw new Error('Missing OPENAI_API_KEY');
   let cred;
-  if (env('SIP_USER') && env('SIP_HA1')) cred = { user: env('SIP_USER'), ha1: env('SIP_HA1'), realm: env('SIP_REALM', 'sip.yemot.co.il.wss') };
+  if (env('SIP_USERNAME') && env('SIP_PASSWORD')) {
+    // Plain SIP like MicroSIP: username + password, unencrypted (browser calls and encryption off on the account).
+    cred = { transport: 'udp', user: env('SIP_USERNAME'), authUser: env('SIP_AUTH_USER') || env('SIP_USERNAME'), password: env('SIP_PASSWORD'),
+      server: env('SIP_SERVER', 'sip.yemot.co.il'), serverPort: Number(env('SIP_SERVER_PORT', '5060')), localPort: Number(env('SIP_LOCAL_PORT', '5070')), domain: env('SIP_DOMAIN', 'sip.yemot.co.il') };
+    log.info(`[boot] plain SIP mode (no encryption) as ${cred.user}`);
+  } else if (env('SIP_USER') && env('SIP_HA1')) cred = { user: env('SIP_USER'), ha1: env('SIP_HA1'), realm: env('SIP_REALM', 'sip.yemot.co.il.wss') };
   else if (cfg.yemotLink) cred = await resolveLink(cfg.yemotLink);
-  else throw new Error('Missing YEMOT_LINK');
-  log.info(`[boot] Yemot line resolved, registering as ****${cred.user.slice(-3)}`);
+  else throw new Error('Missing SIP_USERNAME + SIP_PASSWORD, or YEMOT_LINK');
+  if (cred.transport !== 'udp') log.info(`[boot] Yemot line resolved, registering as ****${cred.user.slice(-3)}`);
   const ua = new SipUA({ ...cred, log, ...(env('YEMOT_WSS') ? { wsUrl: env('YEMOT_WSS') } : {}) });
   ua.on('registered', () => log.info('[sip] registered — waiting for calls'));
   ua.on('registrationFailed', async c => {
     log.error('[sip] registration failed', c);
-    if (!cfg.yemotLink) return;
+    if (!cfg.yemotLink || ua.transport === 'udp') return;
     try { const fresh = await resolveLink(cfg.yemotLink); Object.assign(ua, { user: fresh.user, ha1: fresh.ha1, realm: fresh.realm }); log.info('[sip] re-read the Yemot link, will retry'); }
     catch (e) { log.error('[sip] the Yemot link no longer works — generate a new one and update YEMOT_LINK:', e.message); }
   });

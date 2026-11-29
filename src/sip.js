@@ -1,8 +1,11 @@
-// Minimal SIP user agent over WebSocket (RFC 7118), enough to register to Yemot
-// and answer incoming calls like the Yemot browser softphone does.
+// Minimal SIP user agent, enough to register to Yemot and answer incoming calls.
+// Two transports: 'ws' (WebSocket, like the Yemot browser softphone, encrypted WebRTC media)
+// and 'udp' (plain SIP like MicroSIP, username + password, unencrypted RTP).
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const WebSocket = require('ws');
+const dgram = require('dgram');
+const dns = require('dns').promises;
 const { proxyAgent } = require('./yemot');
 
 const md5 = s => crypto.createHash('md5').update(s).digest('hex');
@@ -48,11 +51,15 @@ function parseChallenge(h) {
 }
 
 class SipUA extends EventEmitter {
-  constructor({ user, ha1, realm, domain = 'sip.yemot.co.il', wsUrl = 'wss://sip.yemot.co.il/ws', origin = 'https://tzvi-mark.uk', expires = 300, log = console }) {
+  constructor({ user, ha1, realm, password, authUser, transport = 'ws', server = 'sip.yemot.co.il', serverPort = 5060, localPort = 5070, domain = 'sip.yemot.co.il', wsUrl = 'wss://sip.yemot.co.il/ws', origin = 'https://tzvi-mark.uk', expires = 300, log = console }) {
     super();
-    Object.assign(this, { user, ha1, realm, domain, wsUrl, origin, expires, log });
-    this.host = rand(12) + '.invalid';
-    this.contact = `<sip:${user}@${this.host};transport=ws>`;
+    Object.assign(this, { user, ha1, realm, password, authUser: authUser || user, transport, server, serverPort, localPort, domain, wsUrl, origin, expires, log });
+    if (transport === 'udp') {
+      this.publicIp = '0.0.0.0'; this.publicPort = localPort; // learned from the server's Via received/rport
+    } else {
+      this.host = rand(12) + '.invalid';
+    }
+    this._setContact();
     this.regCallId = rand(20);
     this.regCseq = 0;
     this.regTag = rand(10);
@@ -62,13 +69,45 @@ class SipUA extends EventEmitter {
     this.backoff = 1000;
   }
 
-  start() { this.stopped = false; this._connect(); }
+  _setContact() {
+    this.contact = this.transport === 'udp'
+      ? `<sip:${this.user}@${this.publicIp}:${this.publicPort};transport=udp>`
+      : `<sip:${this.user}@${this.host};transport=ws>`;
+  }
+
+  via() {
+    return this.transport === 'udp'
+      ? `Via: SIP/2.0/UDP ${this.publicIp}:${this.publicPort};rport;branch=z9hG4bK${rand(16)}`
+      : `Via: SIP/2.0/WSS ${this.host};branch=z9hG4bK${rand(16)}`;
+  }
+
+  start() { this.stopped = false; this.transport === 'udp' ? this._startUdp() : this._connect(); }
+
+  async _startUdp() {
+    const sock = dgram.createSocket('udp4');
+    this.sock = sock;
+    sock.on('message', (buf, rinfo) => {
+      const text = buf.toString('utf8');
+      if (!text.trim()) return; // keepalive
+      try { const m = parse(text); m.rinfo = rinfo; this._onMessage(m); } catch (e) { this.log.error('[sip] bad message', e); }
+    });
+    sock.on('error', e => this.log.error('[sip] udp error', e.message));
+    await new Promise(r => sock.bind(this.localPort, r));
+    try { this.serverIp = /^\d+\.\d+\.\d+\.\d+$/.test(this.server) ? this.server : (await dns.lookup(this.server, { family: 4 })).address; }
+    catch (e) { this.log.error('[sip] cannot resolve', this.server, e.message); return setTimeout(() => this._startUdp(), 10000); }
+    try { this.publicIp = require('os').networkInterfaces && Object.values(require('os').networkInterfaces()).flat().find(i => i && i.family === 'IPv4' && !i.internal).address; } catch (e) {}
+    this._setContact();
+    this.log.info(`[sip] udp ${this.localPort} -> ${this.server} (${this.serverIp}:${this.serverPort})`);
+    this._register(this.expires);
+    clearInterval(this.pingTimer);
+    this.pingTimer = setInterval(() => this._sendTo('\r\n\r\n'), 20000); // keep the NAT mapping open
+  }
 
   stop() {
     this.stopped = true;
     clearTimeout(this.regTimer); clearInterval(this.pingTimer);
     try { if (this.registered) this._register(0); } catch (e) {}
-    setTimeout(() => { try { this.ws && this.ws.close(); } catch (e) {} }, 300);
+    setTimeout(() => { try { this.ws && this.ws.close(); } catch (e) {} try { this.sock && this.sock.close(); } catch (e) {} }, 300);
   }
 
   _connect() {
@@ -93,18 +132,37 @@ class SipUA extends EventEmitter {
     ws.on('error', e => this.log.error('[sip] ws error', e.message));
   }
 
-  _send(text) {
+  _send(text, rinfo) {
+    if (this.transport === 'udp') return this._sendTo(text, rinfo);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(text);
   }
 
+  _sendTo(text, rinfo) {
+    if (!this.sock || !this.serverIp) return;
+    const port = rinfo ? rinfo.port : this.serverPort, addr = rinfo ? rinfo.address : this.serverIp;
+    this.sock.send(Buffer.from(text), port, addr);
+  }
+
+  // UDP is unreliable: resend a request until a response arrives (RFC 3261 timer A, simplified).
+  _sendReliable(key, text, rinfo) {
+    if (this.transport !== 'udp') return this._send(text, rinfo);
+    this._retx ||= new Map();
+    clearTimeout((this._retx.get(key) || {}).t);
+    let wait = 500, tries = 0;
+    const go = () => { this._sendTo(text, rinfo); if (++tries < 7) { this._retx.set(key, { t: setTimeout(go, wait) }); wait = Math.min(wait * 2, 4000); } };
+    go();
+  }
+  _ackRetx(key) { if (this._retx && this._retx.has(key)) { clearTimeout(this._retx.get(key).t); this._retx.delete(key); } }
+
   _auth(chal, method, uri) {
     const c = parseChallenge(chal);
-    if (c.realm && c.realm !== this.realm) this.log.warn(`[sip] realm mismatch: server=${c.realm} link=${this.realm}`);
+    if (!this.password && c.realm && c.realm !== this.realm) this.log.warn(`[sip] realm mismatch: server=${c.realm} link=${this.realm}`);
     const cnonce = rand(16), nc = '00000001';
+    const ha1 = this.password ? md5(`${this.authUser}:${c.realm}:${this.password}`) : this.ha1;
     const ha2 = md5(`${method}:${uri}`);
     const qop = (c.qop || '').split(',').map(s => s.trim()).includes('auth') ? 'auth' : '';
-    const response = qop ? md5(`${this.ha1}:${c.nonce}:${nc}:${cnonce}:${qop}:${ha2}`) : md5(`${this.ha1}:${c.nonce}:${ha2}`);
-    let h = `Digest algorithm=MD5, username="${this.user}", realm="${c.realm}", nonce="${c.nonce}", uri="${uri}", response="${response}"`;
+    const response = qop ? md5(`${ha1}:${c.nonce}:${nc}:${cnonce}:${qop}:${ha2}`) : md5(`${ha1}:${c.nonce}:${ha2}`);
+    let h = `Digest algorithm=MD5, username="${this.authUser}", realm="${c.realm}", nonce="${c.nonce}", uri="${uri}", response="${response}"`;
     if (c.opaque) h += `, opaque="${c.opaque}"`;
     if (qop) h += `, qop=${qop}, cnonce="${cnonce}", nc=${nc}`;
     return h;
@@ -114,7 +172,7 @@ class SipUA extends EventEmitter {
     const uri = `sip:${this.domain}`;
     const lines = [
       `REGISTER ${uri} SIP/2.0`,
-      `Via: SIP/2.0/WSS ${this.host};branch=z9hG4bK${rand(16)}`,
+      this.via(),
       'Max-Forwards: 69',
       `To: <sip:${this.user}@${this.domain}>`,
       `From: <sip:${this.user}@${this.domain}>;tag=${this.regTag}`,
@@ -129,7 +187,7 @@ class SipUA extends EventEmitter {
     if (authHeader) lines.push(authHeader);
     lines.push('Content-Length: 0', '', '');
     this._pendingRegister = { expires, tried: !!authHeader };
-    this._send(lines.join('\r\n'));
+    this._sendReliable('REGISTER', lines.join('\r\n'));
   }
 
   _onMessage(msg) {
@@ -140,6 +198,7 @@ class SipUA extends EventEmitter {
     switch (msg.method) {
       case 'INVITE': {
         const existing = this.calls.get(callId);
+        if (existing && msg.cseq.n === existing.invite.cseq.n) return; // retransmission of the INVITE we are handling
         if (existing) return existing._onReinvite(msg);
         const call = new Call(this, msg);
         this.calls.set(callId, call);
@@ -147,7 +206,7 @@ class SipUA extends EventEmitter {
         this.emit('invite', call);
         return;
       }
-      case 'ACK': { const c = this.calls.get(callId); if (c) c._onAck(msg); return; }
+      case 'ACK': { this._ackRetx('200:' + callId); const c = this.calls.get(callId); if (c) c._onAck(msg); return; }
       case 'CANCEL': {
         const c = this.calls.get(callId);
         this._respondRaw(msg, 200, 'OK');
@@ -181,6 +240,16 @@ class SipUA extends EventEmitter {
 
   _onResponse(msg) {
     if (msg.cseq.method === 'REGISTER' && msg.h('call-id') === this.regCallId) {
+      this._ackRetx('REGISTER');
+      if (this.transport === 'udp') {
+        const via = msg.h('via');
+        const ip = (via.match(/received=([\d.]+)/) || [])[1], port = Number((via.match(/rport=(\d+)/) || [])[1]);
+        if (ip && (ip !== this.publicIp || (port && port !== this.publicPort))) {
+          this.publicIp = ip; if (port) this.publicPort = port; this._setContact();
+          this.log.info(`[sip] public address ${ip}:${this.publicPort}`);
+          if (msg.status >= 200 && msg.status < 300 && this._pendingRegister.expires) return this._register(this.expires); // re-register with the right Contact
+        }
+      }
       if ((msg.status === 401 || msg.status === 407) && !this._pendingRegister.tried) {
         const chal = msg.h(msg.status === 401 ? 'www-authenticate' : 'proxy-authenticate');
         const name = msg.status === 401 ? 'Authorization' : 'Proxy-Authorization';
@@ -215,7 +284,10 @@ class SipUA extends EventEmitter {
     if (req.method === 'INVITE' && status >= 200 && status < 300) for (const rr of req.headers['record-route'] || []) lines.push(`Record-Route: ${rr}`);
     lines.push(`From: ${req.h('from')}`, `To: ${to}`, `Call-ID: ${req.h('call-id')}`, `CSeq: ${req.h('cseq')}`, ...extra);
     lines.push(`Content-Length: ${Buffer.byteLength(body)}`, '', body);
-    this._send(lines.join('\r\n'));
+    const text = lines.join('\r\n');
+    if (this.transport === 'udp' && req.method === 'INVITE' && status >= 200 && status < 300) this._sendReliable('200:' + req.h('call-id'), text, req.rinfo); // until ACK
+    else this._send(text, req.rinfo);
+    return text;
   }
 }
 
@@ -272,7 +344,7 @@ class Call extends EventEmitter {
     const from = this.localTo + (tagOf(this.localTo) ? '' : `;tag=${this.localTag}`);
     const lines = [
       `${method} ${this.remoteTarget} SIP/2.0`,
-      `Via: SIP/2.0/WSS ${this.ua.host};branch=z9hG4bK${rand(16)}`,
+      this.ua.via(),
       'Max-Forwards: 69',
       `To: ${to}`, `From: ${from}`, `Call-ID: ${this.callId}`, `CSeq: ${n} ${method}`,
       ...this.routeSet.map(r => `Route: ${r}`),
@@ -282,12 +354,13 @@ class Call extends EventEmitter {
     lines.push(`Content-Length: ${Buffer.byteLength(body)}`, '', body);
     return new Promise(resolve => {
       this.pending.set(n, { resolve, method, extra, body, tried: !!authHeader });
-      this.ua._send(lines.join('\r\n'));
+      this.ua._sendReliable(`${this.callId}:${n}`, lines.join('\r\n'), this.invite.rinfo);
       setTimeout(() => { if (this.pending.has(n)) { this.pending.delete(n); resolve({ status: 408 }); } }, 10000);
     });
   }
 
   _onResponse(msg) {
+    this.ua._ackRetx(`${this.callId}:${msg.cseq.n}`);
     const p = this.pending.get(msg.cseq.n);
     if (!p || msg.status < 200) return;
     this.pending.delete(msg.cseq.n);
