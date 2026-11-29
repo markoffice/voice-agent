@@ -24,7 +24,14 @@ class Media extends EventEmitter {
     pc.onRemoteTransceiverAdded.subscribe(t => this._wire(t));
     pc.connectionStateChange.subscribe(s => {
       this.log.info('[media] connection', s);
-      if (s === 'connected') { this.connected = true; this.emit('connected'); }
+      if (s === 'connected') {
+        this.connected = true; this.emit('connected');
+        try {
+          const ice = this.pc.dtlsTransports[0].iceTransport;
+          const pair = ice.connection && (ice.connection.nominated || ice.connection.selectedPair);
+          if (pair) this.log.info(`[media] ice pair local=${pair.localCandidate.type} ${pair.localCandidate.host}:${pair.localCandidate.port} remote=${pair.remoteCandidate.type} ${pair.remoteCandidate.host}:${pair.remoteCandidate.port}`);
+        } catch (e) {}
+      }
       if (s === 'failed' || s === 'closed') this.emit('closed', s);
     });
     await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
@@ -60,6 +67,7 @@ class Media extends EventEmitter {
         this.stats.rx++;
         this.stats.rxByPt[pt] = (this.stats.rxByPt[pt] || 0) + 1;
         this.stats.rxSsrcs.add(rtp.header.ssrc);
+        if (this.stats.rxByPt[pt] <= 3) this.log.info(`[media] rx sample pt=${pt} size=${rtp.payload.length} seq=${rtp.header.sequenceNumber} ts=${rtp.header.timestamp} marker=${rtp.header.marker} first-bytes=${rtp.payload.subarray(0, 8).toString('hex')}`);
         if (pt === 0 || pt === 8) this.emit('audio', rtp.payload);
         else if (pt >= 96 && rtp.payload.length === 4) this._dtmf(rtp); // RFC 4733 telephone-event
       });
