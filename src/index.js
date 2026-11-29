@@ -77,8 +77,9 @@ async function handleCall(call, ua) {
   const media = new Media({ log });
   let ai, sdp;
   try { sdp = await media.answer(call.invite.body); }
-  catch (e) { log.error('[call] media failed', e.message); return call.reject(488, 'Not Acceptable Here'); }
+  catch (e) { log.error('[call] media failed', e.message); await media.close(); return call.reject(488, 'Not Acceptable Here'); }
 
+  if (call.state === 'ended') { await media.close(); return; } // caller hung up while we were setting up
   ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions, greeting, codec: media.codec, tools, transcribeModel: cfg.transcribeModel, log });
   ai.connect();
   call.answer(sdp);
@@ -127,7 +128,12 @@ async function main() {
   log.info(`[boot] Yemot line resolved, registering as ****${cred.user.slice(-3)}`);
   const ua = new SipUA({ ...cred, log, ...(env('YEMOT_WSS') ? { wsUrl: env('YEMOT_WSS') } : {}) });
   ua.on('registered', () => log.info('[sip] registered — waiting for calls'));
-  ua.on('registrationFailed', c => log.error('[sip] registration failed', c));
+  ua.on('registrationFailed', async c => {
+    log.error('[sip] registration failed', c);
+    if (!cfg.yemotLink) return;
+    try { const fresh = await resolveLink(cfg.yemotLink); Object.assign(ua, { user: fresh.user, ha1: fresh.ha1, realm: fresh.realm }); log.info('[sip] re-read the Yemot link, will retry'); }
+    catch (e) { log.error('[sip] the Yemot link no longer works — generate a new one and update YEMOT_LINK:', e.message); }
+  });
   ua.on('invite', call => handleCall(call, ua).catch(e => { log.error('[call] error', e); try { call.hangup(); } catch (_) {} }));
   ua.start();
 
@@ -139,5 +145,8 @@ async function main() {
   const bye = () => { log.info('[boot] shutting down'); ua.stop(); setTimeout(() => process.exit(0), 1500); };
   process.on('SIGTERM', bye); process.on('SIGINT', bye);
 }
+
+process.on('unhandledRejection', e => log.error('[process] unhandled', e && e.stack || e));
+process.on('uncaughtException', e => log.error('[process] uncaught', e && e.stack || e));
 
 main().catch(e => { log.error('[boot] fatal:', e.message); process.exit(1); });

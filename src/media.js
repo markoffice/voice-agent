@@ -23,7 +23,7 @@ class Media extends EventEmitter {
     pc.onRemoteTransceiverAdded.subscribe(t => this._wire(t));
     pc.connectionStateChange.subscribe(s => {
       this.log.info('[media] connection', s);
-      if (s === 'connected') this.emit('connected');
+      if (s === 'connected') { this.connected = true; this.emit('connected'); }
       if (s === 'failed' || s === 'closed') this.emit('closed', s);
     });
     await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
@@ -63,7 +63,7 @@ class Media extends EventEmitter {
   _gathered() {
     if (this.pc.iceGatheringState === 'complete') return Promise.resolve();
     return new Promise(res => {
-      const t = setTimeout(res, 3000);
+      const t = setTimeout(res, 1500);
       this.pc.iceGatheringStateChange.subscribe(s => { if (s === 'complete') { clearTimeout(t); res(); } });
     });
   }
@@ -87,6 +87,7 @@ class Media extends EventEmitter {
     const tick = () => {
       if (this.closed) return;
       const due = Math.floor((Date.now() - start) / 20);
+      if (!this.connected) { n = due + 1; this.timer = setTimeout(tick, 10); return; } // hold audio until media is up
       while (n <= due) {
         const had = this.queue.length > 0;
         const frame = this.queue.shift() || Buffer.alloc(FRAME, this._silence());

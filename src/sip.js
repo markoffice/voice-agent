@@ -122,7 +122,7 @@ class SipUA extends EventEmitter {
       `CSeq: ${++this.regCseq} REGISTER`,
       `Contact: ${this.contact};expires=${expires}`,
       `Expires: ${expires}`,
-      'Allow: INVITE,ACK,CANCEL,BYE,REFER,OPTIONS,INFO,NOTIFY',
+      'Allow: INVITE,ACK,CANCEL,BYE,REFER,OPTIONS,INFO,NOTIFY,UPDATE',
       'Supported: path,gruu,outbound',
       'User-Agent: MARK Voice Agent',
     ];
@@ -164,6 +164,11 @@ class SipUA extends EventEmitter {
         const c = this.calls.get(callId);
         if (d && c) c.emit('dtmf', d);
         return;
+      }
+      case 'UPDATE': { // session refresh without SDP, or with SDP: keep our media as is
+        const c = this.calls.get(callId);
+        if (!c) return this._respondRaw(msg, 481, 'Call/Transaction Does Not Exist');
+        return msg.body ? c._onReinvite(msg) : c.respond(msg, 200, 'OK', [`Contact: ${this.contact}`]);
       }
       case 'OPTIONS': case 'NOTIFY': case 'MESSAGE':
         return this._respondRaw(msg, 200, 'OK');
@@ -239,9 +244,11 @@ class Call extends EventEmitter {
   ringing() { if (this.state === 'incoming') this.respond(this.invite, 180, 'Ringing', [`Contact: ${this.ua.contact}`]); }
 
   answer(sdp) {
+    if (this.state !== 'incoming') return false;
     this.localSdp = sdp;
     this.state = 'answered';
-    this.respond(this.invite, 200, 'OK', [`Contact: ${this.ua.contact}`, 'Allow: INVITE,ACK,CANCEL,BYE,REFER,OPTIONS,INFO,NOTIFY', 'Supported: replaces', EXTRA, 'Content-Type: application/sdp'], sdp);
+    this.respond(this.invite, 200, 'OK', [`Contact: ${this.ua.contact}`, 'Allow: INVITE,ACK,CANCEL,BYE,REFER,OPTIONS,INFO,NOTIFY,UPDATE', 'Supported: replaces', EXTRA, 'Content-Type: application/sdp'], sdp);
+    return true;
   }
 
   reject(status = 486, reason = 'Busy Here') {
@@ -255,7 +262,7 @@ class Call extends EventEmitter {
   }
 
   _onAck() { if (this.state === 'answered') { this.state = 'confirmed'; this.emit('confirmed'); } }
-  _onCancel() { if (this.state === 'incoming' || this.state === 'answered') { this.respond(this.invite, 487, 'Request Terminated'); this._ended('canceled'); } }
+  _onCancel() { if (this.state === 'incoming') { this.respond(this.invite, 487, 'Request Terminated'); this._ended('canceled'); } }
 
   _request(method, extra = [], body = '', authHeader, cseq) {
     const n = cseq || ++this.localCseq;
