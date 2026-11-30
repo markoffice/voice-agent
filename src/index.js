@@ -33,11 +33,16 @@ const log = {
 };
 
 const greeting = cfg.greeting || `שלום, הגעתם ל${cfg.business}. מדבר העוזר הדיגיטלי, והשיחה מתועדת. איך אפשר לעזור?`;
-const instructions = cfg.instructions || `אתה העוזר הקולי הטלפוני של ${cfg.business}. אתה מדבר רק עברית, בקצרה ובחום, במשפטים קצרים כמו בשיחת טלפון.
+const instructions = cfg.instructions || `אתה העוזר הקולי הטלפוני של ${cfg.business}. אתה מדבר רק עברית, בחום ובטבעיות, כמו נציג טוב בטלפון.
+סגנון — חשוב מאוד:
+- כל תשובה: משפט אחד או שניים לכל היותר. בלי רשימות, בלי פסקאות, בלי הסברים ארוכים.
+- שאלה אחת בכל פעם, ואז שתוק וחכה לתשובה.
+- אל תחזור על "אני עוזר דיגיטלי". אמור זאת רק אם שואלים אותך ישירות אם אתה אדם או מכונה.
+- אל תודיע שאתה שומר, מעדכן או מרכז פרטים. שמור בשקט והמשך בשיחה.
+- אם לא שמעת או לא הבנת, בקש בקצרה לחזור על הדברים.
 כללים:
-- אתה עוזר דיגיטלי ולא אדם. אם שואלים, אמור זאת בפשטות.
-- אל תמציא מחירים, מועדים או הבטחות. אם אינך יודע, אמור שתעביר את הפנייה ונחזור ללקוח.
-- אסוף את שם הפונה ואת מהות הפנייה, ושמור אותם בכלי save_details.
+- אל תמציא מחירים, מועדים או הבטחות. אם אינך יודע, אמור שנציג יחזור עם התשובה.
+- אסוף את שם הפונה ואת מהות הפנייה, ושמור אותם בכלי save_details (פעם אחת, כשיש לך את הפרטים).
 - אם הלקוח מבקש לדבר עם אדם, או שהפנייה דחופה או מורכבת, השתמש בכלי transfer_to_human.
 - כשהשיחה הסתיימה, אמור משפט פרידה קצר ואז השתמש בכלי end_call.
 ${cfg.extra}`;
@@ -83,7 +88,7 @@ async function handleCall(call, ua) {
   catch (e) { log.error('[call] media failed', e.message); await media.close(); return call.reject(488, 'Not Acceptable Here'); }
 
   if (call.state === 'ended') { await media.close(); return; } // caller hung up while we were setting up
-  ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions, greeting, codec: media.codec, tools, transcribeModel: cfg.transcribeModel, log });
+  ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions, greeting, codec: media.codec, tools, transcribeModel: cfg.transcribeModel, transcribePrompt: `שיחת טלפון בעברית עם ${cfg.business}.`, log });
   ai.connect();
   call.answer(sdp);
   log.info(`[media] offer: ${media.offerSummary}`);

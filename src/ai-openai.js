@@ -4,9 +4,9 @@ const WebSocket = require('ws');
 const { proxyAgent } = require('./yemot');
 
 class OpenAIRealtime extends EventEmitter {
-  constructor({ url, apiKey, model, voice, instructions, greeting, codec, tools, transcribeModel, log = console }) {
+  constructor({ url, apiKey, model, voice, instructions, greeting, codec, tools, transcribeModel, transcribeLanguage, transcribePrompt, log = console }) {
     super();
-    Object.assign(this, { url, apiKey, model, voice, instructions, greeting, codec, tools, transcribeModel, log });
+    Object.assign(this, { url, apiKey, model, voice, instructions, greeting, codec, tools, transcribeModel, transcribeLanguage, transcribePrompt, log });
     this.ready = false;
   }
 
@@ -33,7 +33,8 @@ class OpenAIRealtime extends EventEmitter {
         },
       });
       // Transcription is a separate update so a model-name problem can't break the call.
-      if (this.transcribeModel) this._send({ type: 'session.update', session: { type: 'realtime', audio: { input: { transcription: { model: this.transcribeModel } } } } });
+      // Language + prompt keep the log transcript in Hebrew (the agent itself hears the raw audio).
+      if (this.transcribeModel) this._send({ type: 'session.update', session: { type: 'realtime', audio: { input: { transcription: { model: this.transcribeModel, language: this.transcribeLanguage || 'he', prompt: this.transcribePrompt || '' } } } } });
       this.ready = true;
       this.emit('ready');
       if (this.greeting) this._send({ type: 'response.create', response: { instructions: `פתח את השיחה ואמור בדיוק את המשפט הזה, בעברית: "${this.greeting}"` } });
@@ -57,7 +58,12 @@ class OpenAIRealtime extends EventEmitter {
         let args = {}; try { args = JSON.parse(e.arguments || '{}'); } catch (_) {}
         return this.emit('tool', { name: e.name, callId: e.call_id, args });
       }
+      case 'response.created':
+        this.active = true; return;
       case 'response.done':
+        this.active = false;
+        // A tool result that arrived while another response was speaking gets its reply now.
+        if (this.pendingCreate) { this.pendingCreate = false; this._send({ type: 'response.create' }); }
         return this.emit('responseDone');
       case 'session.updated':
         if (!this._loggedSession) { this._loggedSession = true; const a = e.session && e.session.audio; this.log.info(`[ai] session ok: in=${a && a.input && a.input.format && a.input.format.type} out=${a && a.output && a.output.format && a.output.format.type} vad=${a && a.input && a.input.turn_detection && a.input.turn_detection.type}`); }
@@ -73,7 +79,9 @@ class OpenAIRealtime extends EventEmitter {
 
   toolResult(callId, output, respond = true) {
     this._send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: JSON.stringify(output) } });
-    if (respond) this._send({ type: 'response.create' });
+    if (!respond) return;
+    if (this.active) this.pendingCreate = true; // never two responses at once
+    else this._send({ type: 'response.create' });
   }
 
   close() { try { this.ws && this.ws.close(); } catch (e) {} }
