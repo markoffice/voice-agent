@@ -140,6 +140,24 @@ const scenarios = [
     x.S.sip.send(x.resp(bye, 200, 'OK')); const h = await x.waitHook(); c.stop();
     return { pass: x.hdr(bye, 'Route').includes('10.0.0.1') && bye.split(' ')[1].includes('asterisk@10.0.0.1') && dt >= 400 && c.got >= 20 && h.endReason === 'agent_end', note: `BYE after ${dt} ms (goodbye played first: ${c.got} frames), endReason=${h.endReason}` };
   }],
+  ['Caller silent → asks "still there?", then goodbye, then hangs up', { SILENCE_SECONDS: '1' }, async x => {
+    await x.registered(); const prompts = [];
+    x.S.onAi = (a, e) => { if (e.type !== 'response.create') return; prompts.push((e.response && e.response.instructions) || '');
+      a.ws.send(JSON.stringify({ type: 'response.created' })); x.aiSrv.say(a, 10);
+      setTimeout(() => a.ws.send(JSON.stringify({ type: 'response.done', response: { usage: { input_token_details: { text_tokens: 1000, audio_tokens: 500, cached_tokens_details: { text_tokens: 800 } }, output_token_details: { text_tokens: 50, audio_tokens: 400 } } } })), 50); };
+    const c = await x.call('sl'); const a = await x.waitAi();
+    const bye = await x.waitSip(m => m.startsWith('BYE'), 12000); x.S.sip.send(x.resp(bye, 200, 'OK')); const h = await x.waitHook(); c.stop();
+    const asked = prompts.some(p => p.includes('עדיין על הקו')), bye2 = prompts.some(p => p.includes('end_call'));
+    const u = h.usage || {};
+    return { pass: asked && bye2 && ['silence', 'agent_end'].includes(h.endReason) && u.responses === 3 && u.costUsd > 0, note: `prompts=${prompts.length}, endReason=${h.endReason}, usage: ${u.inputTokens} in / ${u.outputTokens} out ≈ $${u.costUsd}` };
+  }],
+  ['Caller speaks → silence counter resets, no hang-up', { SILENCE_SECONDS: '1' }, async x => {
+    await x.registered(); let creates = 0;
+    x.S.onAi = (a, e) => { if (e.type === 'response.create') { creates++; a.ws.send(JSON.stringify({ type: 'response.created' })); x.aiSrv.say(a, 5); setTimeout(() => a.ws.send(JSON.stringify({ type: 'response.done' })), 30); } };
+    const c = await x.call('sr'); const a = await x.waitAi(); let byeSeen = false; x.S.onSip = raw => { if (raw.startsWith('BYE')) byeSeen = true; };
+    for (let i = 0; i < 6; i++) { await x.sleep(600); a.ws.send(JSON.stringify({ type: 'input_audio_buffer.speech_started' })); }
+    c.stop(); return { pass: !byeSeen && creates === 1, note: `caller kept talking for 3.6 s: extra prompts=${creates - 1}, hung up=${byeSeen}` };
+  }],
   ['AI connection drops mid-call → transfer to human', { TRANSFER_TO: '200' }, async x => {
     await x.registered(); x.S.onSip = (raw, ws) => { if (raw.startsWith('REFER')) ws.send(x.resp(raw, 202, 'Accepted')); };
     const c = await x.call('ad'); const a = await x.waitAi(); await x.sleep(300); a.ws.close();

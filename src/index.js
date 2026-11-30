@@ -21,6 +21,7 @@ const cfg = {
   transferTo: env('TRANSFER_TO'),
   webhook: env('N8N_WEBHOOK'),
   maxCallSec: Number(env('MAX_CALL_SECONDS', '600')),
+  silenceSec: Number(env('SILENCE_SECONDS', '10')),
   maxCalls: Number(env('MAX_CONCURRENT_CALLS', '2')),
   port: Number(env('PORT', '80')),
 };
@@ -44,7 +45,15 @@ const instructions = cfg.instructions || `אתה העוזר הקולי הטלפ�
 - אל תמציא מחירים, מועדים או הבטחות. אם אינך יודע, אמור שנציג יחזור עם התשובה.
 - אסוף את שם הפונה ואת מהות הפנייה, ושמור אותם בכלי save_details (פעם אחת, כשיש לך את הפרטים).
 - אם הלקוח מבקש לדבר עם אדם, או שהפנייה דחופה או מורכבת, השתמש בכלי transfer_to_human.
-- כשהשיחה הסתיימה, אמור משפט פרידה קצר ואז השתמש בכלי end_call.
+מתי לסיים שיחה (משפט פרידה קצר, ואז הכלי end_call):
+- הלקוח נפרד, אומר "תודה, זהו" או מבקש לסיים.
+- קיבלת את הפרטים, שאלת "יש עוד משהו שאפשר לעזור?" והלקוח ענה שלא.
+- טעות במספר, או שיחה לא רלוונטית גם אחרי ניסיון אחד לברר.
+- המערכת מודיעה לך שהלקוח לא עונה.
+מתי לא לסיים:
+- אם הלקוח אמר "רגע", "שנייה", "אל תנתק" או "הלו" — חכה או ענה "כן, אני כאן".
+- באמצע שאלה או נושא פתוח, וגם לא רק בגלל שתיקה קצרה.
+- לפני שמרת את פרטי הפנייה ב-save_details, אם יש פרטים לשמור.
 ${cfg.extra}`;
 
 const tools = [
@@ -63,6 +72,25 @@ function postJson(url, data) {
       req.end(body);
     } catch (e) { log.error('[webhook]', e.message); resolve(); }
   });
+}
+
+// USD per 1M tokens (OpenAI price list, Nov 2026). Override with PRICE_JSON if prices change.
+const PRICES = {
+  full: { text: 4, audio: 32, cached: 0.4, outText: 24, outAudio: 64 },
+  mini: { text: 0.6, audio: 10, cachedText: 0.06, cachedAudio: 0.3, outText: 2.4, outAudio: 20 },
+};
+function usageSummary(u, model) {
+  if (!u) return null;
+  let p = /mini/.test(model) ? PRICES.mini : PRICES.full;
+  try { if (env('PRICE_JSON')) p = { ...p, ...JSON.parse(env('PRICE_JSON')) }; } catch (e) {}
+  const cT = p.cachedText ?? p.cached, cA = p.cachedAudio ?? p.cached;
+  const cost = ((u.inText - u.inCachedText) * p.text + u.inCachedText * cT + (u.inAudio - u.inCachedAudio) * p.audio + u.inCachedAudio * cA
+    + u.outText * p.outText + u.outAudio * p.outAudio) / 1e6;
+  return {
+    inputTokens: u.inText + u.inAudio, outputTokens: u.outText + u.outAudio,
+    audioIn: u.inAudio, cachedIn: u.inCachedText + u.inCachedAudio, audioOut: u.outAudio, textOut: u.outText,
+    responses: u.responses, costUsd: Math.round(cost * 10000) / 10000,
+  };
 }
 
 function waitDrained(media, ms = 8000) {
@@ -100,9 +128,24 @@ async function handleCall(call, ua) {
   }, 5000);
 
   let busy = false;
+  // Silence: after the agent finishes talking, if the caller says nothing for SILENCE_SECONDS,
+  // ask once whether they're still there; then say goodbye; then hang up.
+  let idleTimer = null, idleCount = 0;
+  const stopIdle = () => { clearTimeout(idleTimer); idleTimer = null; };
+  const startIdle = () => {
+    stopIdle(); if (!cfg.silenceSec || busy || call.state === 'ended') return;
+    idleTimer = setTimeout(() => {
+      idleCount++;
+      log.info(`[call] caller silent ${cfg.silenceSec}s (${idleCount})`);
+      if (idleCount === 1) ai.say('הלקוח שותק כבר כמה שניות. שאל בקצרה ובנימוס אם הוא עדיין על הקו.');
+      else if (idleCount === 2) ai.say('הלקוח עדיין לא עונה. אמור משפט פרידה קצר (שנחזור אליו אם צריך) והשתמש בכלי end_call.');
+      else { rec.endReason = 'silence'; call.hangup(); }
+    }, cfg.silenceSec * 1000);
+  };
+  media.on('drained', startIdle);
   media.on('audio', p => ai.sendAudio(p));
-  ai.on('audio', b => media.play(b));
-  ai.on('interrupt', () => { aiStats.speech++; media.clear(); });
+  ai.on('audio', b => { stopIdle(); media.play(b); });
+  ai.on('interrupt', () => { aiStats.speech++; idleCount = 0; stopIdle(); media.clear(); });
   ai.on('transcript', t => {
     rec.transcript.push({ ...t, at: Math.round((Date.now() - started) / 1000) });
     if (t.role === 'caller') aiStats.heard++; else aiStats.said++;
@@ -114,6 +157,7 @@ async function handleCall(call, ua) {
     if (busy) return ai.toolResult(callId, { ok: false }, false);
     if (name === 'end_call') {
       busy = true; rec.endReason = 'agent_end'; ai.toolResult(callId, { ok: true }, false);
+      await Promise.race([new Promise(r => ai.once('responseDone', r)), new Promise(r => setTimeout(r, 4000))]);
       await waitDrained(media); return call.hangup();
     }
     if (name === 'transfer_to_human') {
@@ -129,7 +173,9 @@ async function handleCall(call, ua) {
 
   const limit = setTimeout(() => { rec.endReason = 'time_limit'; call.hangup(); }, cfg.maxCallSec * 1000);
   call.on('ended', async reason => {
-    clearTimeout(limit); clearInterval(statTimer);
+    clearTimeout(limit); clearInterval(statTimer); stopIdle();
+    rec.usage = usageSummary(ai.usage, cfg.model);
+    if (rec.usage) log.info(`[usage] ${rec.usage.inputTokens} in (${rec.usage.audioIn} audio) + ${rec.usage.outputTokens} out (${rec.usage.audioOut} audio) tokens, ${rec.usage.responses} answers ≈ $${rec.usage.costUsd}`);
     ai.close(); await media.close();
     rec.endReason ||= reason;
     rec.endedAt = new Date().toISOString();

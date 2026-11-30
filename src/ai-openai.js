@@ -37,7 +37,7 @@ class OpenAIRealtime extends EventEmitter {
       if (this.transcribeModel) this._send({ type: 'session.update', session: { type: 'realtime', audio: { input: { transcription: { model: this.transcribeModel, language: this.transcribeLanguage || 'he', prompt: this.transcribePrompt || '' } } } } });
       this.ready = true;
       this.emit('ready');
-      if (this.greeting) this._send({ type: 'response.create', response: { instructions: `פתח את השיחה ואמור בדיוק את המשפט הזה, בעברית: "${this.greeting}"` } });
+      if (this.greeting) this._create({ instructions: `פתח את השיחה ואמור בדיוק את המשפט הזה, בעברית: "${this.greeting}"` });
     });
     ws.on('message', d => { let e; try { e = JSON.parse(d); } catch (_) { return; } this._onEvent(e); });
     ws.on('close', (code, reason) => { this.ready = false; this.emit('closed', `${code} ${reason}`); });
@@ -59,16 +59,19 @@ class OpenAIRealtime extends EventEmitter {
         return this.emit('tool', { name: e.name, callId: e.call_id, args });
       }
       case 'response.created':
-        this.active = true; return;
+        this.active = true; this.serverActive = true; return;
       case 'response.done':
-        this.active = false;
-        // A tool result that arrived while another response was speaking gets its reply now.
-        if (this.pendingCreate) { this.pendingCreate = false; this._send({ type: 'response.create' }); }
+        this.active = false; this.serverActive = false;
+        this._addUsage(e.response && e.response.usage);
+        // A tool result / prompt that arrived while another response was speaking gets its turn now.
+        if (this.pendingCreate) { const r = this.pendingCreate; this.pendingCreate = null; this._create(r); }
         return this.emit('responseDone');
       case 'session.updated':
         if (!this._loggedSession) { this._loggedSession = true; const a = e.session && e.session.audio; this.log.info(`[ai] session ok: in=${a && a.input && a.input.format && a.input.format.type} out=${a && a.output && a.output.format && a.output.format.type} vad=${a && a.input && a.input.turn_detection && a.input.turn_detection.type}`); }
         return;
       case 'error':
+        if (e.error && e.error.code === 'conversation_already_has_active_response') return this.log.warn('[ai] (response overlap skipped)');
+        if (this.active && !this.serverActive) { this.active = false; if (this.pendingCreate) { const r = this.pendingCreate; this.pendingCreate = null; this._create(r); } }
         return this.log.error('[ai] error', JSON.stringify(e.error || e));
     }
   }
@@ -79,9 +82,25 @@ class OpenAIRealtime extends EventEmitter {
 
   toolResult(callId, output, respond = true) {
     this._send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: JSON.stringify(output) } });
-    if (!respond) return;
-    if (this.active) this.pendingCreate = true; // never two responses at once
-    else this._send({ type: 'response.create' });
+    if (respond) this._create({});
+  }
+
+  // Ask the model to speak now (e.g. after a long silence). Never two responses at once.
+  say(instructions) { this._create({ instructions }); }
+
+  _create(response) {
+    if (this.active) { this.pendingCreate = { ...(this.pendingCreate || {}), ...response }; return; }
+    this.active = true; // set immediately; response.created confirms it
+    this._send({ type: 'response.create', ...(Object.keys(response).length ? { response } : {}) });
+  }
+
+  _addUsage(u) {
+    if (!u) return;
+    const t = this.usage || (this.usage = { inText: 0, inAudio: 0, inCachedText: 0, inCachedAudio: 0, outText: 0, outAudio: 0, responses: 0 });
+    const i = u.input_token_details || {}, c = i.cached_tokens_details || {}, o = u.output_token_details || {};
+    t.inText += i.text_tokens || 0; t.inAudio += i.audio_tokens || 0;
+    t.inCachedText += c.text_tokens || 0; t.inCachedAudio += c.audio_tokens || 0;
+    t.outText += o.text_tokens || 0; t.outAudio += o.audio_tokens || 0; t.responses++;
   }
 
   close() { try { this.ws && this.ws.close(); } catch (e) {} }
