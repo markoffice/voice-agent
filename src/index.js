@@ -7,8 +7,9 @@ const { Media } = require('./media');
 const { RtpMedia } = require('./rtp-media');
 const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
+const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-02b';
+const VERSION = '2026-12-02c';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -31,6 +32,11 @@ const cfg = {
   toolsSecret: env('TOOLS_SECRET'),
   toolTimeoutMs: Number(env('TOOL_TIMEOUT_MS', '10000')),
   lookupUrl: env('CALL_START_WEBHOOK'),
+  ownerNumbers: env('OWNER_NUMBERS'),
+  ownerWebhook: env('OWNER_WEBHOOK'),
+  ownerSecret: env('OWNER_SECRET') || env('TOOLS_SECRET'),
+  ownerName: env('OWNER_NAME'),
+  ownerGreeting: env('OWNER_GREETING'),
   port: Number(env('PORT', '80')),
 };
 
@@ -84,6 +90,14 @@ const TOOLS_GUIDE = `
 
 // Per call: date/time, the caller lookup (CALL_START_WEBHOOK) and the business tools.
 async function prepareCall(rec) {
+  if (rec.mode === 'owner') {
+    const found = await requestJson(cfg.ownerWebhook, { event: 'call_start', callId: rec.callId, caller: rec.caller }, { timeoutMs: 3000, secret: cfg.ownerSecret, log });
+    let text = `${ownerInstructions(cfg.ownerName)}\nהתאריך והשעה עכשיו: ${nowInIsrael()} (שעון ישראל).`;
+    if (found && typeof found.context === 'string') text += `\nמצב היומן (לידיעתך, לא להקריא אלא אם שואלים): ${found.context}`;
+    if (rec.reminder) text += `\n${rec.reminder}`;
+    const greet = rec.greeting || cfg.ownerGreeting || (cfg.ownerName ? `היי ${cfg.ownerName}, מה צריך?` : 'היי, מה צריך?');
+    return { instructions: text, greeting: greet, custom: ownerTools(cfg.ownerWebhook).map(t => ({ ...t, secret: cfg.ownerSecret })), builtins: builtinTools.filter(t => t.name === 'end_call') };
+  }
   const [custom, found] = await Promise.all([
     toolSource(),
     cfg.lookupUrl ? requestJson(cfg.lookupUrl, { event: 'call_start', callId: rec.callId, caller: rec.caller, path: rec.path, pathName: rec.pathName }, { timeoutMs: 3000, secret: cfg.toolsSecret, log }) : null,
@@ -99,7 +113,7 @@ async function prepareCall(rec) {
     rec.lookup = found;
     log.info('[call] caller lookup: found');
   } else if (cfg.lookupUrl) log.info('[call] caller lookup: no answer');
-  return { instructions: text, greeting: callGreeting, custom };
+  return { instructions: text, greeting: callGreeting, custom, builtins: builtinTools };
 }
 
 function postJson(url, data) {
@@ -143,8 +157,9 @@ function waitDrained(media, ms = 8000) {
 
 async function handleCall(call, ua) {
   const started = Date.now();
-  const rec = { callId: call.callId, caller: call.caller, path: call.path, pathName: call.pathName, startedAt: new Date(started).toISOString(), transcript: [], details: null, actions: [], endReason: '' };
-  log.info(`[call] incoming from ${call.caller} path=${call.path}`);
+  const owner = !!(cfg.ownerNumbers && cfg.ownerWebhook && isOwner(call.caller, cfg.ownerNumbers));
+  const rec = { mode: owner ? 'owner' : 'business', direction: 'in', callId: call.callId, caller: call.caller, path: call.path, pathName: call.pathName, startedAt: new Date(started).toISOString(), transcript: [], details: null, actions: [], endReason: '' };
+  log.info(`[call] incoming from ${call.caller} path=${call.path}${owner ? ' — personal assistant' : ''}`);
   if (ua.calls.size > cfg.maxCalls) return call.reject(486, 'Busy Here');
   call.ringing();
 
@@ -156,10 +171,10 @@ async function handleCall(call, ua) {
   try { sdp = await media.answer(call.invite.body); }
   catch (e) { log.error('[call] media failed', e.message); await media.close(); return call.reject(488, 'Not Acceptable Here'); }
 
-  const { instructions: callInstructions, greeting: callGreeting, custom } = await prep;
+  const { instructions: callInstructions, greeting: callGreeting, custom, builtins } = await prep;
   const customByName = new Map(custom.map(t => [t.name, t]));
   if (call.state === 'ended') { await media.close(); return; } // caller hung up while we were setting up
-  ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions: callInstructions, greeting: callGreeting, codec: media.codec, tools: [...builtinTools, ...custom.map(t => t.def)], transcribeModel: cfg.transcribeModel, transcribePrompt: `שיחת טלפון בעברית עם ${cfg.business}.`, log });
+  ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions: callInstructions, greeting: callGreeting, codec: media.codec, tools: [...builtins, ...custom.map(t => t.def)], transcribeModel: cfg.transcribeModel, transcribePrompt: `שיחת טלפון בעברית עם ${cfg.business}.`, log });
   ai.connect();
   call.answer(sdp);
   log.info(`[media] offer: ${media.offerSummary}`);
@@ -208,7 +223,7 @@ async function handleCall(call, ua) {
     const action = customByName.get(name);
     if (action) {
       pendingTools++; stopIdle(); const t0 = Date.now();
-      const result = await requestJson(action.url, { tool: name, args, callId: rec.callId, caller: rec.caller, path: rec.path }, { timeoutMs: cfg.toolTimeoutMs, secret: cfg.toolsSecret, log });
+      const result = await requestJson(action.url, { tool: name, args, callId: rec.callId, caller: rec.caller, path: rec.path }, { timeoutMs: action.timeoutMs || cfg.toolTimeoutMs, secret: action.secret ?? cfg.toolsSecret, log });
       pendingTools--;
       const ms = Date.now() - t0;
       log.info(`[action] ${name} ${JSON.stringify(args)} -> ${result ? 'ok' : 'failed'} (${ms} ms)`);
@@ -244,7 +259,8 @@ async function handleCall(call, ua) {
     rec.endedAt = new Date().toISOString();
     rec.durationSec = Math.round((Date.now() - started) / 1000);
     log.info(`[call] ended (${rec.endReason}) after ${rec.durationSec}s`);
-    if (cfg.webhook) await postJson(cfg.webhook, rec);
+    if (rec.mode === 'owner') await requestJson(cfg.ownerWebhook, { event: 'call_end', ...rec }, { timeoutMs: 10000, secret: cfg.ownerSecret, log });
+    else if (cfg.webhook) await postJson(cfg.webhook, rec);
   });
 }
 

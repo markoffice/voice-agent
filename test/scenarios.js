@@ -272,6 +272,28 @@ const scenarios = [
     const ok = !!bm && bm.description.includes('אישור מפורש') && bm.parameters.properties.date && tools.filter(t => t.name === 'end_call').length === 1;
     return { pass: ok, note: `tools=${tools.map(t => t.name).join(',')}; confirm text=${!!bm?.description.includes('אישור מפורש')}; built-in end_call not overridden` };
   }],
+  ['Owner calls → personal assistant: own tools, diary context, call log to N8N', { OWNER_NUMBERS: '+972-52-123-4567', OWNER_WEBHOOK: 'http://127.0.0.1:9965/assistant', OWNER_SECRET: 'own', OWNER_NAME: 'צבי' }, async x => {
+    const biz = fakeBiz(9965, (path, body) => body.event === 'call_start' ? { context: 'להיום יש 1 פריטים פתוחים: רואה חשבון' } : body.tool === 'save_item' ? { ok: true, id: 7, saved: body.args.title } : { ok: true });
+    await x.registered(); let instr = '', tools = [], out = null;
+    x.S.onAi = (a, e) => {
+      if (e.type === 'session.update' && e.session.instructions) { instr = e.session.instructions; tools = (e.session.tools || []).map(t => t.name); }
+      if (e.type === 'conversation.item.create' && e.item.type === 'function_call_output') out = e.item.output;
+    };
+    const c = await x.call('ow'); const a = await x.waitAi(); await x.sleep(500);
+    a.ws.send(JSON.stringify({ type: 'response.function_call_arguments.done', name: 'save_item', call_id: 'o1', arguments: '{"title":"להתקשר לרואה החשבון","when":"2026-12-03 10:00"}' }));
+    await x.sleep(600); x.S.sip.send(x.inDialog('BYE', 'ow', c.agentTo, 11)); await x.sleep(1200); c.stop(); biz.close();
+    const save = biz.reqs.find(r => r.body?.tool === 'save_item'), end = biz.reqs.find(r => r.body?.event === 'call_end');
+    const ok = instr.includes('העוזר האישי של צבי') && instr.includes('רואה חשבון') && tools.includes('save_item') && tools.includes('web_search') && tools.includes('end_call') && !tools.includes('save_details')
+      && save?.secret === 'own' && save.body.caller === '0521234567' && out?.includes('"id":7') && end?.body?.mode === 'owner' && end.body.actions?.length === 1 && !x.S.webhook;
+    return { pass: ok, note: `tools=${tools.join(',')}; saved via N8N=${!!save}; call log → owner webhook=${!!end}, business webhook untouched=${!x.S.webhook}` };
+  }],
+  ['Other callers still get the business agent when OWNER_NUMBERS is set', { OWNER_NUMBERS: '0559999999', OWNER_WEBHOOK: 'http://127.0.0.1:9966/assistant' }, async x => {
+    const biz = fakeBiz(9966, () => ({ ok: true }));
+    await x.registered(); let tools = [];
+    x.S.onAi = (a, e) => { if (e.type === 'session.update' && e.session.tools) tools = e.session.tools.map(t => t.name); };
+    const c = await x.call('nb'); await x.waitAi(); await x.sleep(500); c.stop(); biz.close();
+    return { pass: tools.includes('save_details') && !tools.includes('save_item') && biz.reqs.length === 0, note: `tools=${tools.join(',')}; assistant webhook calls=${biz.reqs.length}` };
+  }],
   ['Webhook payload: caller, path, details, transcript', {}, async x => {
     await x.registered(); const c = await x.call('wh'); const a = await x.waitAi(); await x.sleep(300);
     a.ws.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'שלום, אני משה' }));
