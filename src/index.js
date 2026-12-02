@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-02c';
+const VERSION = '2026-12-02d';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -166,17 +166,24 @@ async function handleCall(call, ua) {
   const media = ua.transport === 'udp'
     ? new RtpMedia({ publicIp: ua.publicIp, portMin: Number(env('RTP_PORT_MIN', '40000')), portMax: Number(env('RTP_PORT_MAX', '40199')), log })
     : new Media({ log });
-  let ai, sdp;
+  let sdp;
   const prep = prepareCall(rec); // runs while the media is being set up
   try { sdp = await media.answer(call.invite.body); }
   catch (e) { log.error('[call] media failed', e.message); await media.close(); return call.reject(488, 'Not Acceptable Here'); }
 
-  const { instructions: callInstructions, greeting: callGreeting, custom, builtins } = await prep;
-  const customByName = new Map(custom.map(t => [t.name, t]));
+  const prepared = await prep;
   if (call.state === 'ended') { await media.close(); return; } // caller hung up while we were setting up
+  return runSession({ call, media, rec, prepared, answerSdp: sdp, started });
+}
+
+// The conversation itself — the same for incoming calls and for calls we place.
+async function runSession({ call, media, rec, prepared, answerSdp, started, onEnd }) {
+  let ai;
+  const { instructions: callInstructions, greeting: callGreeting, custom, builtins } = prepared;
+  const customByName = new Map(custom.map(t => [t.name, t]));
   ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions: callInstructions, greeting: callGreeting, codec: media.codec, tools: [...builtins, ...custom.map(t => t.def)], transcribeModel: cfg.transcribeModel, transcribePrompt: `שיחת טלפון בעברית עם ${cfg.business}.`, log });
   ai.connect();
-  call.answer(sdp);
+  if (answerSdp) call.answer(answerSdp);
   log.info(`[media] offer: ${media.offerSummary}`);
   log.info(`[media] using ${media.codec.toUpperCase()}`);
   const aiStats = { speech: 0, heard: 0, said: 0 };
@@ -232,7 +239,7 @@ async function handleCall(call, ua) {
       return ai.toolResult(callId, result ?? { ok: false, error: 'המערכת לא זמינה כרגע. אל תמציא תשובה: אמור ללקוח שנציג יחזור אליו ושמור את הפרטים.' });
     }
     if (name === 'end_call') {
-      busy = true; rec.endReason = 'agent_end'; ai.toolResult(callId, { ok: true }, false);
+      busy = true; rec.endReason = 'agent_end'; rec.endCallReason = String((args && args.reason) || ''); ai.toolResult(callId, { ok: true }, false);
       await Promise.race([new Promise(r => ai.once('responseDone', r)), new Promise(r => setTimeout(r, 4000))]);
       await waitDrained(media); return call.hangup();
     }
@@ -259,9 +266,91 @@ async function handleCall(call, ua) {
     rec.endedAt = new Date().toISOString();
     rec.durationSec = Math.round((Date.now() - started) / 1000);
     log.info(`[call] ended (${rec.endReason}) after ${rec.durationSec}s`);
+    if (onEnd) { try { await onEnd(rec); } catch (e) { log.error('[call] onEnd', e.message); } }
     if (rec.mode === 'owner') await requestJson(cfg.ownerWebhook, { event: 'call_end', ...rec }, { timeoutMs: 10000, secret: cfg.ownerSecret, log });
     else if (cfg.webhook) await postJson(cfg.webhook, rec);
   });
+}
+
+// ---- Reminder calls (outgoing) ----
+function dialString(n) {
+  const d = String(n || '').replace(/\D/g, '');
+  const intl = d.startsWith('972') ? d : d.startsWith('0') ? '972' + d.slice(1) : d;
+  const fmt = env('DIAL_FORMAT', 'intl'); // intl = 9725..., local = 05..., plus = +9725...
+  if (fmt === 'local') return intl.startsWith('972') ? '0' + intl.slice(3) : intl;
+  if (fmt === 'plus') return '+' + intl;
+  return intl;
+}
+
+function reminderInstructions(r) {
+  return `זו שיחה יזומה: אתה מתקשר אליו כדי להזכיר.
+התזכורת: "${r.title}"${r.details ? ' — ' + r.details : ''}${r.when ? ` (נקבע ל-${r.when})` : ''}. מספר הפריט: ${r.itemId || 'לא ידוע'}.
+את התזכורת כבר אמרת בפתיח. עכשיו:
+- אם הוא אומר שזה בוצע או שהוא מטפל בזה עכשיו — complete_item עם מספר הפריט.
+- אם הוא מבקש לדחות ("עוד שעה", "מחר בבוקר") — update_item עם remind_when. "בעוד X" מחשבים מהשעה של עכשיו.
+- אם הוא רק מאשר ששמע — אל תשנה כלום.
+- אם הוא מבקש עוד דברים — עזור כרגיל.
+- אם נשמע שזה תא קולי או הודעה מוקלטת — מיד end_call עם reason "voicemail", בלי להשאיר הודעה.
+- בסוף: משפט פרידה קצר ו-end_call.`;
+}
+
+async function reminderOutcome(rec, req) {
+  const now = new Date();
+  const attempt = Number(req.attempt || 1), max = Number(req.maxAttempts || env('REMINDER_ATTEMPTS', '3'));
+  const callerSpoke = rec.transcript.some(t => t.role === 'caller');
+  const voicemail = /voicemail|תא קולי/i.test(rec.endCallReason || '');
+  const acted = rec.actions.some(a => a.ok && a.tool !== 'list_items');
+  const human = rec.answered && !voicemail && (callerSpoke || acted || (rec.endReason === 'remote_bye' && rec.durationSec >= 4));
+  let patch = null;
+  if (human) {
+    if (rec.actions.some(a => a.tool === 'complete_item' && a.ok)) rec.result = 'בוצע';
+    else if (rec.actions.some(a => a.tool === 'update_item' && a.ok && a.args && a.args.remind_when)) rec.result = 'נדחה';
+    else { rec.result = 'הוזכר'; patch = { call_status: 'called', attempts: attempt, last_call_at: now.toISOString() }; }
+  } else {
+    rec.result = voicemail ? 'תא קולי' : ({ busy: 'תפוס', rejected: 'נדחתה', no_answer: 'לא ענה', bad_number: 'מספר שגוי' }[rec.endReason] || (rec.answered ? 'לא הגיב' : 'נכשל'));
+    const retryMin = Number(req.retryMinutes || env('REMINDER_RETRY_MINUTES', '10'));
+    patch = attempt >= max
+      ? { call_status: 'no_answer', attempts: attempt, last_call_at: now.toISOString() }
+      : { call_status: 'retry', attempts: attempt, last_call_at: now.toISOString(), next_try_at: new Date(now.getTime() + retryMin * 60000).toISOString() };
+  }
+  log.info(`[reminder] item ${rec.itemId || '-'}: ${rec.result} (attempt ${attempt}/${max})`);
+  if (patch && rec.itemId) await requestJson(cfg.ownerWebhook, { tool: 'item_patch', id: rec.itemId, patch }, { timeoutMs: 10000, secret: cfg.ownerSecret, log });
+}
+
+async function placeReminderCall(ua, req) {
+  if (ua.transport !== 'udp') return { ok: false, error: 'outbound calls need plain SIP mode (SIP_USERNAME/SIP_PASSWORD)' };
+  if (!cfg.ownerWebhook) return { ok: false, error: 'OWNER_WEBHOOK is not set' };
+  if (!ua.registered) return { ok: false, error: 'not_registered' };
+  if (ua.calls.size >= cfg.maxCalls) return { ok: false, error: 'lines_busy' };
+  const to = req.to || String(cfg.ownerNumbers).split(/[,\s;]+/).filter(Boolean)[0];
+  if (!to) return { ok: false, error: 'no number to call' };
+  const media = new RtpMedia({ publicIp: ua.publicIp, portMin: Number(env('RTP_PORT_MIN', '40000')), portMax: Number(env('RTP_PORT_MAX', '40199')), log });
+  const sdp = await media.offer();
+  const call = ua.dial(dialString(to), sdp, { ringSeconds: Number(env('RING_SECONDS', '25')) });
+  const started = Date.now();
+  const rec = { mode: 'owner', direction: 'out', callId: call.callId, caller: to, itemId: Number(req.itemId) || 0, startedAt: new Date(started).toISOString(), transcript: [], details: null, actions: [], endReason: '', attempt: Number(req.attempt || 1) };
+  const name = cfg.ownerName ? cfg.ownerName + ', ' : '';
+  rec.greeting = req.greeting || `היי ${name}מזכיר לך: ${req.title || 'יש לך תזכורת'}. לסמן שבוצע, או לדחות?`;
+  rec.reminder = reminderInstructions({ ...req, itemId: rec.itemId });
+  log.info(`[call] calling ${dialString(to)} — reminder #${rec.itemId}: ${req.title || ''} (attempt ${rec.attempt})`);
+  const prep = prepareCall(rec);
+  call.on('progress', st => log.info(`[call] ${st === 180 ? 'ringing' : 'progress ' + st}`));
+  call.on('answered', async answerSdp => {
+    rec.answered = true;
+    try { media.setAnswer(answerSdp); } catch (e) { log.error('[call] media', e.message); return call.hangup(); }
+    const prepared = await prep;
+    if (call.state === 'ended') { await media.close(); rec.endReason = 'remote_bye'; rec.durationSec = 0; await reminderOutcome(rec, req); return; }
+    runSession({ call, media, rec, prepared, started, onEnd: r => reminderOutcome(r, req) });
+  });
+  call.once('ended', async reason => {
+    if (rec.answered) return; // the session reports it
+    await media.close();
+    Object.assign(rec, { endReason: reason, durationSec: 0, endedAt: new Date().toISOString(), failure: call.failure || '' });
+    log.info(`[call] reminder call not answered: ${reason}${call.failure ? ' (' + call.failure + ')' : ''}`);
+    await reminderOutcome(rec, req);
+    await requestJson(cfg.ownerWebhook, { event: 'call_end', ...rec }, { timeoutMs: 10000, secret: cfg.ownerSecret, log });
+  });
+  return { ok: true, callId: call.callId };
 }
 
 async function main() {
@@ -289,6 +378,17 @@ async function main() {
 
   http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    if (req.method === 'POST' && req.url.split('?')[0] === '/call') {
+      let body = '';
+      req.on('data', c => { body += c; if (body.length > 20000) req.destroy(); });
+      req.on('end', async () => {
+        if (!cfg.ownerSecret || req.headers['x-agent-secret'] !== cfg.ownerSecret) { res.statusCode = 401; return res.end('{"ok":false,"error":"unauthorized"}'); }
+        let j; try { j = JSON.parse(body || '{}'); } catch (e) { res.statusCode = 400; return res.end('{"ok":false,"error":"bad json"}'); }
+        try { const r = await placeReminderCall(ua, j); res.statusCode = r.ok ? 200 : 409; res.end(JSON.stringify(r)); }
+        catch (e) { log.error('[call] place failed', e.message); res.statusCode = 500; res.end(JSON.stringify({ ok: false, error: e.message })); }
+      });
+      return;
+    }
     res.end(JSON.stringify({ service: 'MARK Voice Agent', version: VERSION, registered: ua.registered, activeCalls: ua.calls.size }));
   }).listen(cfg.port, () => log.info(`[boot] status page on :${cfg.port}`));
 

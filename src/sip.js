@@ -190,6 +190,14 @@ class SipUA extends EventEmitter {
     this._sendReliable('REGISTER', lines.join('\r\n'));
   }
 
+  // Outgoing call (plain SIP mode). Returns an OutCall that emits 'progress', 'answered' (with SDP) and 'ended'.
+  dial(number, sdp, { ringSeconds = 25 } = {}) {
+    const call = new OutCall(this, number, sdp, ringSeconds);
+    this.calls.set(call.callId, call);
+    call._sendInvite();
+    return call;
+  }
+
   _onMessage(msg) {
     if (msg.method && msg.method !== 'OPTIONS') this.log.info(`[sip] <- ${msg.method} cseq=${msg.cseq.n}${msg.body ? ' (with SDP)' : ''}`);
     if (msg.status && msg.cseq.method !== 'REGISTER') this.log.info(`[sip] <- ${msg.status} ${msg.reason} for ${msg.cseq.method}`);
@@ -392,6 +400,115 @@ class Call extends EventEmitter {
     this.ua.calls.delete(this.callId);
     this.emit('ended', reason);
   }
+}
+
+// A call we place. In-dialog requests (BYE, REFER) reuse Call: From = us (localTo), To = them (remoteFrom).
+class OutCall extends Call {
+  constructor(ua, number, sdp, ringSeconds) {
+    super(ua, { h: () => '', headers: {}, cseq: { n: -1 }, rinfo: undefined });
+    this.callId = `${rand(20)}@mark`;
+    this.number = this.caller = String(number);
+    this.localTo = `<sip:${ua.user}@${ua.domain}>;tag=${this.localTag}`;
+    this.inviteTo = `<sip:${this.number}@${ua.domain}>`;
+    this.remoteFrom = this.inviteTo;
+    this.remoteTarget = this.requestUri = `sip:${this.number}@${ua.domain}`;
+    this.routeSet = [];
+    this.localSdp = sdp;
+    this.inviteCseq = 0;
+    this.state = 'calling';
+    this.direction = 'out';
+    this.ringSeconds = ringSeconds;
+  }
+
+  _via() {
+    return this.ua.transport === 'udp'
+      ? `Via: SIP/2.0/UDP ${this.ua.publicIp}:${this.ua.publicPort};rport;branch=${this.branch}`
+      : `Via: SIP/2.0/WSS ${this.ua.host};branch=${this.branch}`;
+  }
+
+  _sendInvite(authHeader) {
+    this.inviteCseq++;
+    this.branch = `z9hG4bK${rand(16)}`;
+    this.authHeader = authHeader;
+    const lines = [
+      `INVITE ${this.requestUri} SIP/2.0`, this._via(), 'Max-Forwards: 70',
+      `From: ${this.localTo}`, `To: ${this.inviteTo}`, `Call-ID: ${this.callId}`, `CSeq: ${this.inviteCseq} INVITE`,
+      `Contact: ${this.ua.contact}`, 'Allow: INVITE,ACK,CANCEL,BYE,REFER,OPTIONS,INFO,NOTIFY,UPDATE', 'User-Agent: MARK Voice Agent',
+      ...(authHeader ? [authHeader] : []),
+      'Content-Type: application/sdp', `Content-Length: ${Buffer.byteLength(this.localSdp)}`, '', this.localSdp,
+    ];
+    this.ua._sendReliable(`${this.callId}:inv`, lines.join('\r\n'));
+    clearTimeout(this.ringTimer);
+    this.ringTimer = setTimeout(() => this.cancel('no_answer'), this.ringSeconds * 1000);
+  }
+
+  // ACK for a final non-2xx answer: same branch as the INVITE (RFC 3261 17.1.1.3).
+  _ackFailure(msg) {
+    this.ua._send([`ACK ${this.requestUri} SIP/2.0`, this._via(), 'Max-Forwards: 70', `From: ${this.localTo}`, `To: ${msg.h('to')}`,
+      `Call-ID: ${this.callId}`, `CSeq: ${this.inviteCseq} ACK`, 'Content-Length: 0', '', ''].join('\r\n'));
+  }
+
+  // ACK for 200 OK: a new transaction, sent along the dialog's route to the remote target.
+  _ackSuccess() {
+    this.ua._send([`ACK ${this.remoteTarget} SIP/2.0`, this.ua.via(), 'Max-Forwards: 70', `From: ${this.localTo}`, `To: ${this.remoteFrom}`,
+      `Call-ID: ${this.callId}`, `CSeq: ${this.inviteCseq} ACK`, ...this.routeSet.map(r => `Route: ${r}`), 'Content-Length: 0', '', ''].join('\r\n'));
+  }
+
+  cancel(reason = 'canceled') {
+    if (this.state !== 'calling' && this.state !== 'ringing') return;
+    this.cancelReason = reason;
+    this.ua._ackRetx(`${this.callId}:inv`);
+    if (!this.gotProvisional) return this._ended(reason); // nothing to cancel on the wire yet
+    this.ua._sendReliable(`${this.callId}:cancel`, [`CANCEL ${this.requestUri} SIP/2.0`, this._via(), 'Max-Forwards: 70', `From: ${this.localTo}`, `To: ${this.inviteTo}`,
+      `Call-ID: ${this.callId}`, `CSeq: ${this.inviteCseq} CANCEL`, 'Content-Length: 0', '', ''].join('\r\n'));
+    setTimeout(() => this._ended(reason), 8000); // if the 487 never comes
+  }
+
+  _onResponse(msg) {
+    if (msg.cseq.method === 'CANCEL') return this.ua._ackRetx(`${this.callId}:cancel`);
+    if (msg.cseq.method !== 'INVITE') return super._onResponse(msg);
+    if (msg.cseq.n !== this.inviteCseq) return;
+    this.ua._ackRetx(`${this.callId}:inv`);
+    if (msg.status < 200) {
+      this.gotProvisional = true;
+      if ((msg.status === 180 || msg.status === 183) && this.state === 'calling') { this.state = 'ringing'; this.emit('progress', msg.status); }
+      if (this.cancelReason && this.state !== 'ended') this.cancel(this.cancelReason);
+      return;
+    }
+    if (msg.status >= 300) {
+      this._ackFailure(msg);
+      if ((msg.status === 401 || msg.status === 407) && !this.authTried && this.state !== 'ended' && !this.cancelReason) {
+        this.authTried = true;
+        const chal = msg.h(msg.status === 401 ? 'www-authenticate' : 'proxy-authenticate');
+        return this._sendInvite(`${msg.status === 401 ? 'Authorization' : 'Proxy-Authorization'}: ${this.ua._auth(chal, 'INVITE', this.requestUri)}`);
+      }
+      clearTimeout(this.ringTimer);
+      const st = msg.status;
+      const reason = this.cancelReason || (st === 486 || st === 600 ? 'busy' : st === 603 ? 'rejected' : st === 404 || st === 484 || st === 604 ? 'bad_number'
+        : st === 480 || st === 408 || st === 487 ? 'no_answer' : 'failed');
+      this.failure = `${st} ${msg.reason}`;
+      return this._ended(reason);
+    }
+    // 2xx
+    if (this.state === 'confirmed' || this.state === 'ended') { if (this.state === 'confirmed') this._ackSuccess(); return; } // retransmitted 200
+    clearTimeout(this.ringTimer);
+    this.remoteFrom = msg.h('to');
+    this.remoteTarget = uriOf(msg.h('contact')) || this.requestUri;
+    this.routeSet = (msg.headers['record-route'] || []).flatMap(r => r.split(/,(?=\s*<)/)).map(x => x.trim()).reverse();
+    this.state = 'confirmed';
+    this._ackSuccess();
+    if (this.cancelReason) { this.hangup(); return; } // answered just as we gave up
+    this.emit('answered', msg.body);
+  }
+
+  async hangup() {
+    if (this.state === 'calling' || this.state === 'ringing') return this.cancel('canceled');
+    if (this.state === 'ended') return;
+    await this._request('BYE');
+    this._ended('local_bye');
+  }
+
+  _ended(reason) { clearTimeout(this.ringTimer); super._ended(reason); }
 }
 
 module.exports = { SipUA, parse, md5 };

@@ -22,6 +22,41 @@ class RtpMedia extends Media {
     throw new Error('no free RTP port');
   }
 
+  async _open() {
+    const { sock, port } = await this._bind();
+    this.sock = sock; this.localPort = port;
+    this.stats = { rx: 0, rxByPt: {}, rxSsrcs: new Set(), tx: 0 };
+    sock.on('message', (buf, rinfo) => this._onRtp(buf, rinfo));
+    sock.on('error', e => this.log.error('[rtp] socket error', e.message));
+  }
+
+  // Outgoing call: we offer G.711 (A-law first, like Israeli carriers) and wait for the answer.
+  async offer() {
+    await this._open();
+    this.dtmfPt = 101;
+    return [
+      'v=0', `o=- ${Date.now()} 1 IN IP4 ${this.publicIp}`, 's=MARK Voice Agent', `c=IN IP4 ${this.publicIp}`, 't=0 0',
+      `m=audio ${this.localPort} RTP/AVP 8 0 101`,
+      'a=rtpmap:8 PCMA/8000', 'a=rtpmap:0 PCMU/8000', 'a=rtpmap:101 telephone-event/8000', 'a=fmtp:101 0-16',
+      'a=ptime:20', 'a=sendrecv', '',
+    ].join('\r\n');
+  }
+
+  setAnswer(answerSdp) {
+    this.offerSummary = answerSdp.split(/\r?\n/).filter(l => /^(m=audio|c=IN|a=rtpmap|a=sendrecv|a=crypto)/.test(l)).join(' | ');
+    const m = answerSdp.match(/^m=audio (\d+) \S+ ([\d ]+)/m);
+    if (!m) throw new Error('No audio in the answer');
+    const pick = m[2].trim().split(/\s+/).map(Number).find(p => p === 0 || p === 8);
+    if (pick === undefined) throw new Error('The other side did not accept G.711');
+    this.payloadType = pick; this.codec = pick === 8 ? 'pcma' : 'pcmu';
+    const te = (answerSdp.match(/^a=rtpmap:(\d+) telephone-event\/8000/mi) || [])[1];
+    this.dtmfPt = te ? Number(te) : null;
+    this.remote = { address: (answerSdp.match(/^c=IN IP4 ([\d.]+)/m) || [])[1], port: Number(m[1]) };
+    this.connected = true;
+    setImmediate(() => { this.log.info(`[media] rtp ${this.localPort} -> ${this.remote.address}:${this.remote.port}`); this.emit('connected'); });
+    this._startPacer();
+  }
+
   async answer(offerSdp) {
     this.offerSummary = offerSdp.split(/\r?\n/).filter(l => /^(m=audio|c=IN|a=rtpmap|a=sendrecv|a=sendonly|a=recvonly|a=inactive|a=crypto)/.test(l)).join(' | ');
     if (/^m=audio \d+ RTP\/S?AVPF?/m.test(offerSdp) && /RTP\/SAVP/.test(offerSdp)) throw new Error('The call is encrypted (SRTP). Turn off encryption on this SIP account in Yemot.');
@@ -36,11 +71,8 @@ class RtpMedia extends Media {
     const te = (offerSdp.match(/^a=rtpmap:(\d+) telephone-event\/8000/mi) || [])[1];
     this.dtmfPt = te ? Number(te) : null;
 
-    const { sock, port } = await this._bind();
-    this.sock = sock; this.localPort = port;
-    this.stats = { rx: 0, rxByPt: {}, rxSsrcs: new Set(), tx: 0 };
-    sock.on('message', (buf, rinfo) => this._onRtp(buf, rinfo));
-    sock.on('error', e => this.log.error('[rtp] socket error', e.message));
+    await this._open();
+    const port = this.localPort;
 
     const fmts = [pick, ...(this.dtmfPt != null ? [this.dtmfPt] : [])];
     const sdp = [
@@ -59,7 +91,7 @@ class RtpMedia extends Media {
   _onRtp(buf, rinfo) {
     if (buf.length < 12 || (buf[0] >> 6) !== 2) return;
     // Symmetric RTP: answer to wherever the caller's audio really comes from (works through NAT).
-    if (!this.latched) { this.latched = true; if (rinfo.address !== this.remote.address || rinfo.port !== this.remote.port) this.log.info(`[media] latched to ${rinfo.address}:${rinfo.port}`); this.remote = { address: rinfo.address, port: rinfo.port }; }
+    if (!this.latched && this.remote) { this.latched = true; if (rinfo.address !== this.remote.address || rinfo.port !== this.remote.port) this.log.info(`[media] latched to ${rinfo.address}:${rinfo.port}`); this.remote = { address: rinfo.address, port: rinfo.port }; }
     const cc = buf[0] & 0x0f, hasExt = buf[0] & 0x10, hasPad = buf[0] & 0x20;
     const pt = buf[1] & 0x7f;
     let off = 12 + cc * 4;

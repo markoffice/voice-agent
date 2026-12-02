@@ -5,7 +5,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "test": "node test/ssrc-mismatch.js && node test/udp-mode.js && node test/scenarios.js"
+    "test": "node test/ssrc-mismatch.js && node test/udp-mode.js && node test/outbound.js && node test/scenarios.js"
   },
   "license": "UNLICENSED",
   "dependencies": {
