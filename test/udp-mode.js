@@ -16,7 +16,7 @@ const hdr = (raw, n) => (raw.match(new RegExp('^' + n + ':\\s*(.*)$', 'mi')) || 
 const ai = new WebSocket.Server({ port: AI_PORT });
 ai.on('connection', ws => ws.on('message', d => {
   const e = JSON.parse(d);
-  if (e.type === 'response.create') for (let i = 0; i < 50; i++) ws.send(JSON.stringify({ type: 'response.output_audio.delta', delta: Buffer.alloc(160, 0x42).toString('base64') }));
+  if (e.type === 'response.create') { for (let i = 0; i < 50; i++) ws.send(JSON.stringify({ type: 'response.output_audio.delta', delta: Buffer.alloc(160, 0x42).toString('base64') })); ws.send(JSON.stringify({ type: 'response.done' })); }
   if (e.type === 'input_audio_buffer.append') R.aiFrames++;
 }));
 http.createServer((q, s) => { let b = ''; q.on('data', c => b += c); q.on('end', () => { R.webhook = JSON.parse(b); s.end('ok'); }); }).listen(HOOK_PORT);

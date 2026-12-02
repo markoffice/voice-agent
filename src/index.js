@@ -7,6 +7,7 @@ const { Media } = require('./media');
 const { RtpMedia } = require('./rtp-media');
 const { OpenAIRealtime } = require('./ai-openai');
 
+const VERSION = '2026-12-02';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -41,6 +42,8 @@ const instructions = cfg.instructions || `אתה העוזר הקולי הטלפ�
 - אל תחזור על "אני עוזר דיגיטלי". אמור זאת רק אם שואלים אותך ישירות אם אתה אדם או מכונה.
 - אל תודיע שאתה שומר, מעדכן או מרכז פרטים. שמור בשקט והמשך בשיחה.
 - אם לא שמעת או לא הבנת, בקש בקצרה לחזור על הדברים.
+- ענה ישר, בלי משפט פתיחה כמו "רגע, אני אסביר" או "אני מסדר את זה".
+- אתה מדבר רק על נושאים של ${cfg.business} ועל הפנייה של הלקוח. על שאלות שלא קשורות (ידע כללי, חישובים, תרגומים, מחירים בעולם וכו') אמור בנימוס שאתה יכול לעזור רק בנושאי העסק, ושאל במה אפשר לעזור.
 כללים:
 - אל תמציא מחירים, מועדים או הבטחות. אם אינך יודע, אמור שנציג יחזור עם התשובה.
 - אסוף את שם הפונה ואת מהות הפנייה, ושמור אותם בכלי save_details (פעם אחת, כשיש לך את הפרטים).
@@ -143,7 +146,14 @@ async function handleCall(call, ua) {
     }, cfg.silenceSec * 1000);
   };
   media.on('drained', startIdle);
-  media.on('audio', p => ai.sendAudio(p));
+  // The greeting plays to the end: callers often say "hello" as the call connects, which would cut it off.
+  let listening = !greeting;
+  const startListening = () => { if (!listening) { listening = true; log.info('[call] greeting done, listening'); } };
+  if (!listening) {
+    ai.once('responseDone', () => waitDrained(media).then(startListening));
+    setTimeout(startListening, 15000); // safety net
+  }
+  media.on('audio', p => { if (listening) ai.sendAudio(p); });
   ai.on('audio', b => { stopIdle(); media.play(b); });
   ai.on('interrupt', () => { aiStats.speech++; idleCount = 0; stopIdle(); media.clear(); });
   ai.on('transcript', t => {
@@ -192,7 +202,7 @@ async function main() {
     // Plain SIP like MicroSIP: username + password, unencrypted (browser calls and encryption off on the account).
     cred = { transport: 'udp', user: env('SIP_USERNAME'), authUser: env('SIP_AUTH_USER') || env('SIP_USERNAME'), password: env('SIP_PASSWORD'),
       server: env('SIP_SERVER', 'sip.yemot.co.il'), serverPort: Number(env('SIP_SERVER_PORT', '5060')), localPort: Number(env('SIP_LOCAL_PORT', '5070')), domain: env('SIP_DOMAIN', 'sip.yemot.co.il') };
-    log.info(`[boot] plain SIP mode (no encryption) as ${cred.user}`);
+    log.info(`[boot] version ${VERSION} — plain SIP mode (no encryption) as ${cred.user}`);
   } else if (env('SIP_USER') && env('SIP_HA1')) cred = { user: env('SIP_USER'), ha1: env('SIP_HA1'), realm: env('SIP_REALM', 'sip.yemot.co.il.wss') };
   else if (cfg.yemotLink) cred = await resolveLink(cfg.yemotLink);
   else throw new Error('Missing SIP_USERNAME + SIP_PASSWORD, or YEMOT_LINK');
@@ -210,7 +220,7 @@ async function main() {
 
   http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.end(JSON.stringify({ service: 'MARK Voice Agent', registered: ua.registered, activeCalls: ua.calls.size }));
+    res.end(JSON.stringify({ service: 'MARK Voice Agent', version: VERSION, registered: ua.registered, activeCalls: ua.calls.size }));
   }).listen(cfg.port, () => log.info(`[boot] status page on :${cfg.port}`));
 
   const bye = () => { log.info('[boot] shutting down'); ua.stop(); setTimeout(() => process.exit(0), 1500); };

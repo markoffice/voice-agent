@@ -50,7 +50,8 @@ async function runScenario(name, envExtra, script) {
   const aiSrv = new WebSocket.Server({ port: P + 1 });
   aiSrv.on('connection', ws => {
     const a = { ws, frames: 0, events: [] }; S.ai.push(a);
-    ws.on('message', d => { const e = JSON.parse(d); a.events.push(e.type); if (e.type === 'input_audio_buffer.append') a.frames++; if (S.onAi) S.onAi(a, e); });
+    ws.on('message', d => { const e = JSON.parse(d); a.events.push(e.type); if (e.type === 'input_audio_buffer.append') { a.frames++; a.firstFrameAt ||= Date.now(); } if (S.onAi) S.onAi(a, e);
+      if (e.type === 'response.create' && !S.ownDone) setTimeout(() => { try { ws.send(JSON.stringify({ type: 'response.done' })); } catch (_) {} }, 20); }); // like the real API
   });
   aiSrv.say = (a, frames, byte = 0x42) => { for (let i = 0; i < frames; i++) a.ws.send(JSON.stringify({ type: 'response.output_audio.delta', delta: Buffer.alloc(160, byte).toString('base64') })); };
   // fake webhook
@@ -105,7 +106,7 @@ async function runScenario(name, envExtra, script) {
 const scenarios = [
   ['Caller hangs up mid-call (BYE from Yemot)', {}, async x => {
     await x.registered(); const c = await x.call('a1'); const a = await x.waitAi();
-    await x.sleep(600); x.S.sip.send(x.inDialog('BYE', 'a1', c.agentTo, 11));
+    await x.sleep(1200); x.S.sip.send(x.inDialog('BYE', 'a1', c.agentTo, 11));
     const ok = await x.waitSip(m => m.startsWith('SIP/2.0 200') && x.hdr(m, 'CSeq').includes('BYE'));
     const h = await x.waitHook(); c.stop();
     return { pass: !!ok && h.endReason === 'remote_bye' && a.frames > 10, note: `AI received ${a.frames} audio frames; webhook endReason=${h.endReason}` };
@@ -115,6 +116,13 @@ const scenarios = [
     const c = await x.call('pcma', [usePCMA()]); const a = await x.waitAi(); await x.sleep(1500);
     const su = a.events.includes('session.update'); c.stop();
     return { pass: c.pt === 8 && c.got >= 45 && su, note: `codec pt=${c.pt}, caller heard ${c.got}/50 frames` };
+  }],
+  ['Greeting is not cut off: caller audio reaches the AI only after it', {}, async x => {
+    await x.registered(); x.S.ownDone = true;
+    x.S.onAi = (a, e) => { if (e.type === 'response.create' && !a.greeted) { a.greeted = Date.now(); x.aiSrv.say(a, 100); setTimeout(() => a.ws.send(JSON.stringify({ type: 'response.done' })), 50); } };
+    const t0 = Date.now(); const c = await x.call('gr'); const a = await x.waitAi(); await x.sleep(3500); c.stop();
+    const after = a.firstFrameAt ? a.firstFrameAt - a.greeted : -1;
+    return { pass: c.got >= 95 && after >= 1800 && after < 4000 && a.frames > 20, note: `greeting heard ${c.got}/100 frames; caller audio sent to AI ${after} ms after the greeting started (greeting = 2000 ms)` };
   }],
   ['Barge-in: caller speaks, AI playback stops', {}, async x => {
     await x.registered(); const c = await x.call('bi'); const a = await x.waitAi(); await x.sleep(300);
