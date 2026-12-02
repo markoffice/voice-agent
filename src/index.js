@@ -6,8 +6,9 @@ const { SipUA } = require('./sip');
 const { Media } = require('./media');
 const { RtpMedia } = require('./rtp-media');
 const { OpenAIRealtime } = require('./ai-openai');
+const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 
-const VERSION = '2026-12-02';
+const VERSION = '2026-12-02b';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -24,6 +25,12 @@ const cfg = {
   maxCallSec: Number(env('MAX_CALL_SECONDS', '600')),
   silenceSec: Number(env('SILENCE_SECONDS', '10')),
   maxCalls: Number(env('MAX_CONCURRENT_CALLS', '2')),
+  toolsJson: env('AGENT_TOOLS'),
+  toolsUrl: env('TOOLS_URL'),
+  toolsWebhook: env('TOOLS_WEBHOOK'),
+  toolsSecret: env('TOOLS_SECRET'),
+  toolTimeoutMs: Number(env('TOOL_TIMEOUT_MS', '10000')),
+  lookupUrl: env('CALL_START_WEBHOOK'),
   port: Number(env('PORT', '80')),
 };
 
@@ -42,7 +49,7 @@ const instructions = cfg.instructions || `אתה העוזר הקולי הטלפ�
 - אל תחזור על "אני עוזר דיגיטלי". אמור זאת רק אם שואלים אותך ישירות אם אתה אדם או מכונה.
 - אל תודיע שאתה שומר, מעדכן או מרכז פרטים. שמור בשקט והמשך בשיחה.
 - אם לא שמעת או לא הבנת, בקש בקצרה לחזור על הדברים.
-- ענה ישר, בלי משפט פתיחה כמו "רגע, אני אסביר" או "אני מסדר את זה".
+- ענה ישר, בלי משפט פתיחה כמו "רגע, אני אסביר" או "אני מסדר את זה" (חוץ מ"רגע, אני בודק" לפני כלי שבודק מידע).
 - אתה מדבר רק על נושאים של ${cfg.business} ועל הפנייה של הלקוח. על שאלות שלא קשורות (ידע כללי, חישובים, תרגומים, מחירים בעולם וכו') אמור בנימוס שאתה יכול לעזור רק בנושאי העסק, ושאל במה אפשר לעזור.
 כללים:
 - אל תמציא מחירים, מועדים או הבטחות. אם אינך יודע, אמור שנציג יחזור עם התשובה.
@@ -59,11 +66,41 @@ const instructions = cfg.instructions || `אתה העוזר הקולי הטלפ�
 - לפני שמרת את פרטי הפנייה ב-save_details, אם יש פרטים לשמור.
 ${cfg.extra}`;
 
-const tools = [
+const builtinTools = [
   { type: 'function', name: 'save_details', description: 'שמירת פרטי הפונה והפנייה', parameters: { type: 'object', properties: { name: { type: 'string', description: 'שם הפונה' }, phone: { type: 'string', description: 'טלפון לחזרה אם שונה מהמספר המתקשר' }, request: { type: 'string', description: 'מהות הפנייה בקצרה' }, urgent: { type: 'boolean' } }, required: ['request'] } },
   { type: 'function', name: 'transfer_to_human', description: 'העברת השיחה לנציג אנושי', parameters: { type: 'object', properties: { reason: { type: 'string' } } } },
   { type: 'function', name: 'end_call', description: 'סיום השיחה אחרי משפט פרידה', parameters: { type: 'object', properties: { reason: { type: 'string' } } } },
 ];
+
+const toolSource = makeToolSource({ json: cfg.toolsJson, url: cfg.toolsUrl, defaultUrl: cfg.toolsWebhook, secret: cfg.toolsSecret, log });
+
+const TOOLS_GUIDE = `
+פעולות במערכת של העסק:
+- יש לך כלים שבודקים מידע ומבצעים פעולות במערכת. כשהלקוח מבקש משהו שכלי עושה, השתמש בו — אל תגיד שאינך יכול.
+- לפני כלי שבודק מידע אמור משפט קצר אחד, כמו "רגע, אני בודק".
+- את התוצאה מסור במשפט פשוט. אל תקריא מזהים, קודים או נתונים טכניים.
+- אם כלי נכשל או לא החזיר תשובה, אל תמציא. אמור שנציג יחזור אליו, ושמור את הפרטים ב-save_details.
+- מספר הטלפון של המתקשר כבר ידוע למערכת ונשלח עם כל פעולה. אל תבקש אותו, אלא אם הלקוח רוצה שיחזרו אליו למספר אחר.`;
+
+// Per call: date/time, the caller lookup (CALL_START_WEBHOOK) and the business tools.
+async function prepareCall(rec) {
+  const [custom, found] = await Promise.all([
+    toolSource(),
+    cfg.lookupUrl ? requestJson(cfg.lookupUrl, { event: 'call_start', callId: rec.callId, caller: rec.caller, path: rec.path, pathName: rec.pathName }, { timeoutMs: 3000, secret: cfg.toolsSecret, log }) : null,
+  ]);
+  let text = `${instructions}\nהתאריך והשעה עכשיו: ${nowInIsrael()} (שעון ישראל).`;
+  if (custom.length) text += TOOLS_GUIDE;
+  let callGreeting = greeting;
+  if (found) {
+    const context = typeof found.context === 'string' ? found.context : (found.greeting || found.instructions ? '' : JSON.stringify(found));
+    if (context) text += `\nמידע מהמערכת על המתקשר (להשתמש בו בטבעיות, לא להקריא): ${context.slice(0, 3000)}`;
+    if (typeof found.instructions === 'string' && found.instructions) text += `\n${found.instructions}`;
+    if (typeof found.greeting === 'string' && found.greeting) callGreeting = found.greeting;
+    rec.lookup = found;
+    log.info('[call] caller lookup: found');
+  } else if (cfg.lookupUrl) log.info('[call] caller lookup: no answer');
+  return { instructions: text, greeting: callGreeting, custom };
+}
 
 function postJson(url, data) {
   return new Promise(resolve => {
@@ -106,7 +143,7 @@ function waitDrained(media, ms = 8000) {
 
 async function handleCall(call, ua) {
   const started = Date.now();
-  const rec = { caller: call.caller, path: call.path, pathName: call.pathName, startedAt: new Date(started).toISOString(), transcript: [], details: null, endReason: '' };
+  const rec = { callId: call.callId, caller: call.caller, path: call.path, pathName: call.pathName, startedAt: new Date(started).toISOString(), transcript: [], details: null, actions: [], endReason: '' };
   log.info(`[call] incoming from ${call.caller} path=${call.path}`);
   if (ua.calls.size > cfg.maxCalls) return call.reject(486, 'Busy Here');
   call.ringing();
@@ -115,11 +152,14 @@ async function handleCall(call, ua) {
     ? new RtpMedia({ publicIp: ua.publicIp, portMin: Number(env('RTP_PORT_MIN', '40000')), portMax: Number(env('RTP_PORT_MAX', '40199')), log })
     : new Media({ log });
   let ai, sdp;
+  const prep = prepareCall(rec); // runs while the media is being set up
   try { sdp = await media.answer(call.invite.body); }
   catch (e) { log.error('[call] media failed', e.message); await media.close(); return call.reject(488, 'Not Acceptable Here'); }
 
+  const { instructions: callInstructions, greeting: callGreeting, custom } = await prep;
+  const customByName = new Map(custom.map(t => [t.name, t]));
   if (call.state === 'ended') { await media.close(); return; } // caller hung up while we were setting up
-  ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions, greeting, codec: media.codec, tools, transcribeModel: cfg.transcribeModel, transcribePrompt: `שיחת טלפון בעברית עם ${cfg.business}.`, log });
+  ai = new OpenAIRealtime({ url: env('OPENAI_URL'), apiKey: cfg.openaiKey, model: cfg.model, voice: cfg.voice, instructions: callInstructions, greeting: callGreeting, codec: media.codec, tools: [...builtinTools, ...custom.map(t => t.def)], transcribeModel: cfg.transcribeModel, transcribePrompt: `שיחת טלפון בעברית עם ${cfg.business}.`, log });
   ai.connect();
   call.answer(sdp);
   log.info(`[media] offer: ${media.offerSummary}`);
@@ -130,13 +170,13 @@ async function handleCall(call, ua) {
     log.info(`[stats] audio from caller: ${st.rx || 0} packets ${JSON.stringify(st.rxByPt || {})} ssrc=${st.rxSsrcs ? st.rxSsrcs.size : 0} | audio to caller: ${st.tx || 0} | AI: caller-speech=${aiStats.speech} heard=${aiStats.heard} said=${aiStats.said}`);
   }, 5000);
 
-  let busy = false;
+  let busy = false, pendingTools = 0;
   // Silence: after the agent finishes talking, if the caller says nothing for SILENCE_SECONDS,
   // ask once whether they're still there; then say goodbye; then hang up.
   let idleTimer = null, idleCount = 0;
   const stopIdle = () => { clearTimeout(idleTimer); idleTimer = null; };
   const startIdle = () => {
-    stopIdle(); if (!cfg.silenceSec || busy || call.state === 'ended') return;
+    stopIdle(); if (!cfg.silenceSec || busy || pendingTools || call.state === 'ended') return;
     idleTimer = setTimeout(() => {
       idleCount++;
       log.info(`[call] caller silent ${cfg.silenceSec}s (${idleCount})`);
@@ -147,7 +187,7 @@ async function handleCall(call, ua) {
   };
   media.on('drained', startIdle);
   // The greeting plays to the end: callers often say "hello" as the call connects, which would cut it off.
-  let listening = !greeting;
+  let listening = !callGreeting;
   const startListening = () => { if (!listening) { listening = true; log.info('[call] greeting done, listening'); } };
   if (!listening) {
     ai.once('responseDone', () => waitDrained(media).then(startListening));
@@ -165,6 +205,17 @@ async function handleCall(call, ua) {
   ai.on('tool', async ({ name, callId, args }) => {
     if (name === 'save_details') { rec.details = { ...(rec.details || {}), ...args }; return ai.toolResult(callId, { ok: true }); }
     if (busy) return ai.toolResult(callId, { ok: false }, false);
+    const action = customByName.get(name);
+    if (action) {
+      pendingTools++; stopIdle(); const t0 = Date.now();
+      const result = await requestJson(action.url, { tool: name, args, callId: rec.callId, caller: rec.caller, path: rec.path }, { timeoutMs: cfg.toolTimeoutMs, secret: cfg.toolsSecret, log });
+      pendingTools--;
+      const ms = Date.now() - t0;
+      log.info(`[action] ${name} ${JSON.stringify(args)} -> ${result ? 'ok' : 'failed'} (${ms} ms)`);
+      rec.actions.push({ tool: name, args, ok: !!result, ms, result });
+      if (call.state === 'ended') return;
+      return ai.toolResult(callId, result ?? { ok: false, error: 'המערכת לא זמינה כרגע. אל תמציא תשובה: אמור ללקוח שנציג יחזור אליו ושמור את הפרטים.' });
+    }
     if (name === 'end_call') {
       busy = true; rec.endReason = 'agent_end'; ai.toolResult(callId, { ok: true }, false);
       await Promise.race([new Promise(r => ai.once('responseDone', r)), new Promise(r => setTimeout(r, 4000))]);
@@ -177,7 +228,9 @@ async function handleCall(call, ua) {
       const ok = await call.transfer(cfg.transferTo);
       rec.endReason = ok ? 'transferred' : 'transfer_failed';
       if (!ok) { busy = false; ai.toolResult(callId, { ok: false, message: 'ההעברה נכשלה. התנצל, שמור את הפרטים ואמור שנחזור אליו.' }); }
+      return;
     }
+    if (!['save_details'].includes(name)) ai.toolResult(callId, { ok: false, error: `אין כלי בשם ${name}` });
   });
   ai.on('closed', why => { if (call.state !== 'ended') { log.warn('[ai] closed during call', why); if (cfg.transferTo) call.transfer(cfg.transferTo); else call.hangup(); } });
 

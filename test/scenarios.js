@@ -43,6 +43,18 @@ function inDialog(method, callId, agentTo, cseq, tag = 'c1', body = '', extra = 
   return [`${method} sip:${USER}@x.invalid;transport=ws SIP/2.0`, `Via: SIP/2.0/WSS yemot;branch=z9hG4bK${method}${cseq}`, `From: "0521234567" <sip:0521234567@sip.yemot.co.il>;tag=${tag}`, `To: ${agentTo}`, `Call-ID: ${callId}`, `CSeq: ${cseq} ${method}`, ...extra, `Content-Length: ${Buffer.byteLength(body)}`, '', body].join('\r\n');
 }
 
+
+// fake business system (N8N): records requests, answers with route(path, body)
+function fakeBiz(port, route) {
+  const reqs = [];
+  const srv = http.createServer((req, res) => { let b = ''; req.on('data', c => b += c); req.on('end', async () => {
+    const body = b ? JSON.parse(b) : null; reqs.push({ method: req.method, path: req.url, body, secret: req.headers['x-agent-secret'] });
+    const out = await route(req.url, body, req.method); if (out === undefined) return; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(out)); }); }).listen(port);
+  return { reqs, close: () => srv.close() };
+}
+const TOOL_ORDER = JSON.stringify([{ name: 'check_order', description: 'בדיקת סטטוס הזמנה', params: { order_id: 'מספר הזמנה' }, required: ['order_id'] },
+  { name: 'cancel_order', description: 'ביטול הזמנה', params: { order_id: 'מספר הזמנה' }, confirm: true, url: 'http://127.0.0.1:9962/cancel' }]);
+
 async function runScenario(name, envExtra, script) {
   const P = port; port += 10;
   const S = { log: [], sip: null, ai: [], webhook: null, regCount: 0, msgs: [] };
@@ -214,6 +226,51 @@ const scenarios = [
   ['Yemot connection drops → reconnects and re-registers', {}, async x => {
     await x.registered(); x.S.sip.terminate(); await x.sleep(2500);
     return { pass: x.S.regCount >= 2, note: `registrations: ${x.S.regCount}` };
+  }],
+  ['Caller lookup at call start: context + date reach the agent', { CALL_START_WEBHOOK: 'http://127.0.0.1:9961/lookup', TOOLS_SECRET: 'sek' }, async x => {
+    const biz = fakeBiz(9961, () => ({ context: 'הלקוח משה כהן, הזמנה פתוחה מספר 1234' }));
+    await x.registered(); let instr = '';
+    x.S.onAi = (a, e) => { if (e.type === 'session.update' && e.session.instructions) instr = e.session.instructions; };
+    const c = await x.call('lk'); await x.waitAi(); await x.sleep(500); c.stop(); biz.close();
+    const r = biz.reqs[0] || {};
+    const ok = r.body?.caller === '0521234567' && r.secret === 'sek' && instr.includes('משה כהן') && instr.includes('שעון ישראל');
+    return { pass: ok, note: `lookup got caller=${r.body?.caller}, secret ok=${r.secret === 'sek'}, context in instructions=${instr.includes('משה כהן')}, date=${instr.includes('שעון ישראל')}` };
+  }],
+  ['Business tool: agent calls N8N, the answer goes back to the AI', { AGENT_TOOLS: TOOL_ORDER, TOOLS_WEBHOOK: 'http://127.0.0.1:9962/tools', TOOLS_SECRET: 'sek' }, async x => {
+    const biz = fakeBiz(9962, (path, body) => path === '/tools' ? { status: 'נשלחה', eta: 'מחר עד 12:00' } : { ok: true });
+    await x.registered(); let toolNames = [], output = null, created = 0;
+    x.S.onAi = (a, e) => {
+      if (e.type === 'session.update' && e.session.tools) toolNames = e.session.tools.map(t => t.name);
+      if (e.type === 'conversation.item.create' && e.item.type === 'function_call_output') output = e.item;
+      if (e.type === 'response.create' && output) created++;
+    };
+    const c = await x.call('tl1'); const a = await x.waitAi(); await x.sleep(500);
+    a.ws.send(JSON.stringify({ type: 'response.function_call_arguments.done', name: 'check_order', call_id: 'c1', arguments: '{"order_id":"1234"}' }));
+    await x.sleep(600); x.S.sip.send(x.inDialog('BYE', 'tl1', c.agentTo, 11)); const h = await x.waitHook(); c.stop(); biz.close();
+    const r = biz.reqs.find(q => q.path === '/tools') || {};
+    const ok = toolNames.includes('check_order') && toolNames.includes('cancel_order') && r.body?.tool === 'check_order' && r.body?.args?.order_id === '1234' && r.body?.caller === '0521234567' && r.secret === 'sek'
+      && output?.call_id === 'c1' && output.output.includes('מחר עד 12:00') && created >= 1 && h.actions?.[0]?.ok === true;
+    return { pass: ok, note: `tools=${toolNames.join(',')}; N8N got ${JSON.stringify(r.body?.args)} from ${r.body?.caller}; AI got: ${output?.output}; logged actions=${h.actions?.length}` };
+  }],
+  ['Business tool fails (N8N down/slow) → AI told not to invent, call continues', { AGENT_TOOLS: TOOL_ORDER, TOOLS_WEBHOOK: 'http://127.0.0.1:9963/tools', TOOL_TIMEOUT_MS: '800' }, async x => {
+    const biz = fakeBiz(9963, () => undefined); // never answers
+    await x.registered(); let output = null;
+    x.S.onAi = (a, e) => { if (e.type === 'conversation.item.create' && e.item.type === 'function_call_output') output = e.item; };
+    const c = await x.call('tl2'); const a = await x.waitAi(); await x.sleep(300);
+    a.ws.send(JSON.stringify({ type: 'response.function_call_arguments.done', name: 'check_order', call_id: 'c2', arguments: '{"order_id":"9"}' }));
+    await x.sleep(1500); const stillUp = !x.S.msgs.some(m => m.startsWith('BYE'));
+    x.S.sip.send(x.inDialog('BYE', 'tl2', c.agentTo, 11)); const h = await x.waitHook(); c.stop(); biz.close();
+    const ok = output?.call_id === 'c2' && output.output.includes('אל תמציא') && stillUp && h.actions?.[0]?.ok === false;
+    return { pass: ok, note: `AI got: ${output?.output?.slice(0, 60)}…; call still up=${stillUp}` };
+  }],
+  ['Tools from TOOLS_URL (edit in N8N, no redeploy); confirm flag reaches the AI', { TOOLS_URL: 'http://127.0.0.1:9964/list', TOOLS_WEBHOOK: 'http://127.0.0.1:9964/run' }, async x => {
+    const biz = fakeBiz(9964, path => path === '/list' ? { tools: [{ name: 'book_meeting', description: 'קביעת פגישה', params: { date: 'תאריך', time: 'שעה' }, confirm: true }, { name: 'end_call', description: 'x' }] } : { ok: true });
+    await x.registered(); let tools = [];
+    x.S.onAi = (a, e) => { if (e.type === 'session.update' && e.session.tools) tools = e.session.tools; };
+    const c = await x.call('tl3'); await x.waitAi(); await x.sleep(500); c.stop(); biz.close();
+    const bm = tools.find(t => t.name === 'book_meeting');
+    const ok = !!bm && bm.description.includes('אישור מפורש') && bm.parameters.properties.date && tools.filter(t => t.name === 'end_call').length === 1;
+    return { pass: ok, note: `tools=${tools.map(t => t.name).join(',')}; confirm text=${!!bm?.description.includes('אישור מפורש')}; built-in end_call not overridden` };
   }],
   ['Webhook payload: caller, path, details, transcript', {}, async x => {
     await x.registered(); const c = await x.call('wh'); const a = await x.waitAi(); await x.sleep(300);
