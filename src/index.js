@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-02d';
+const VERSION = '2026-12-02e';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -308,6 +308,7 @@ async function reminderOutcome(rec, req) {
     else { rec.result = 'הוזכר'; patch = { call_status: 'called', attempts: attempt, last_call_at: now.toISOString() }; }
   } else {
     rec.result = voicemail ? 'תא קולי' : ({ busy: 'תפוס', rejected: 'נדחתה', no_answer: 'לא ענה', bad_number: 'מספר שגוי' }[rec.endReason] || (rec.answered ? 'לא הגיב' : 'נכשל'));
+    if (rec.failure && !/^48[07]/.test(rec.failure)) rec.result += ` (${rec.failure})`;
     const retryMin = Number(req.retryMinutes || env('REMINDER_RETRY_MINUTES', '10'));
     patch = attempt >= max
       ? { call_status: 'no_answer', attempts: attempt, last_call_at: now.toISOString() }
