@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-02e';
+const VERSION = '2026-12-03';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -276,7 +276,7 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
 function dialString(n) {
   const d = String(n || '').replace(/\D/g, '');
   const intl = d.startsWith('972') ? d : d.startsWith('0') ? '972' + d.slice(1) : d;
-  const fmt = env('DIAL_FORMAT', 'intl'); // intl = 9725..., local = 05..., plus = +9725...
+  const fmt = env('DIAL_FORMAT', 'plus'); // plus = +9725... (Zadarma: '+' means international), intl = 9725..., local = 05...
   if (fmt === 'local') return intl.startsWith('972') ? '0' + intl.slice(3) : intl;
   if (fmt === 'plus') return '+' + intl;
   return intl;

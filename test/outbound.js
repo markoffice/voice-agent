@@ -90,7 +90,7 @@ let out = ''; agent.stdout.on('data', d => out += d); agent.stderr.on('data', d 
     check('POST /call accepted', r1.status === 200 && r1.body.ok, JSON.stringify(r1.body));
     await waitFor(() => S.acked200, 6000);
     const inv = S.msgs.filter(m => m.startsWith('INVITE'));
-    check('INVITE to the owner in international format, re-sent with digest auth', inv.length === 2 && S.ruri === 'sip:972556738802@sip.zadarma.com' && /Proxy-Authorization/.test(inv[1]), S.ruri);
+    check('INVITE to the owner in international format, re-sent with digest auth', inv.length === 2 && S.ruri === 'sip:+972556738802@sip.zadarma.com' && /Proxy-Authorization/.test(inv[1]), S.ruri);
     check('ACK for the 407, then ACK for the 200 along the Record-Route', S.msgs.filter(m => m.startsWith('ACK')).length >= 2 && /^Route: <sip:127\.0\.0\.1:9700;lr>/m.test(S.acked200) && S.acked200.startsWith('ACK sip:callee@127.0.0.1:9700'));
     await sleep(2500);
     const sess = AIS.sessions[0] || {};
