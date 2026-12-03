@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-03e';
+const VERSION = '2026-12-03f';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -215,8 +215,9 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
     ai.once('responseDone', () => waitDrained(media).then(startListening));
     setTimeout(startListening, 15000); // safety net
   }
-  media.on('audio', p => { if (listening) ai.sendAudio(p); });
-  ai.on('audio', b => { stopIdle(); media.play(b); });
+  let onHold = false; // while the provider rings the human: the AI neither hears nor speaks
+  media.on('audio', p => { if (listening && !onHold) ai.sendAudio(p); });
+  ai.on('audio', b => { if (onHold) return; stopIdle(); media.play(b); });
   ai.on('interrupt', () => { aiStats.speech++; idleCount = 0; stopIdle(); media.clear(); });
   ai.on('transcript', t => {
     rec.transcript.push({ ...t, at: Math.round((Date.now() - started) / 1000) });
@@ -259,6 +260,7 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
       // Accepted only means the provider is trying. Wait for its progress report (NOTIFY) or its BYE:
       // 2xx = the caller is connected to the human, so we leave; 3xx-6xx = the human didn't take it.
       let code = 0;
+      if (ok) { onHold = true; stopIdle(); media.clear(); }
       if (ok) code = await new Promise(r => {
         if (call.state === 'ended') return r(200);
         const t = setTimeout(() => r(200), 45000); // no report: assume the provider took over
@@ -270,6 +272,7 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
       log.info(`[transfer] result ${ok ? code : 'refused'}`);
       rec.endReason = moved ? 'transferred' : 'transfer_failed';
       if (moved) { if (call.state !== 'ended') call.hangup(); return; }
+      onHold = false;
       if (call.state !== 'ended') { busy = false; ai.say('ההעברה לנציג לא הצליחה. התנצל בקצרה, אמור שנחזור אליו בהקדם, ושמור את הפרטים שלו.'); }
       return;
     }
