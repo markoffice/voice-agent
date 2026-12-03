@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-03b';
+const VERSION = '2026-12-03c';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -229,6 +229,11 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
     if (busy) return ai.toolResult(callId, { ok: false }, false);
     const action = customByName.get(name);
     if (action) {
+      const missing = (action.def?.parameters?.required || []).filter(k => args?.[k] === undefined || String(args[k]).trim() === '');
+      if (missing.length) {
+        log.info(`[action] ${name} ${JSON.stringify(args)} -> missing ${missing.join(',')}`);
+        return ai.toolResult(callId, { ok: false, error: `חסר: ${missing.join(', ')}. שאל את המתקשר מה בדיוק הוא רוצה ואז קרא שוב עם הערך המלא.` });
+      }
       pendingTools++; stopIdle(); const t0 = Date.now();
       const result = await requestJson(action.url, { tool: name, args, callId: rec.callId, caller: rec.caller, path: rec.path }, { timeoutMs: action.timeoutMs || cfg.toolTimeoutMs, secret: action.secret ?? cfg.toolsSecret, log });
       pendingTools--;
