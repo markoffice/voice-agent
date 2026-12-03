@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-03c';
+const VERSION = '2026-12-03d';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -252,14 +252,17 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
       if (!cfg.transferTo) return ai.toolResult(callId, { ok: false, message: 'אין נציג זמין כרגע. אמור ללקוח שנחזור אליו בהקדם ושמור את פרטיו.' });
       busy = true; ai.toolResult(callId, { ok: true, message: 'אמור ללקוח שאתה מעביר אותו לנציג' });
       await new Promise(r => ai.once('responseDone', r)); await waitDrained(media);
-      const ok = await call.transfer(cfg.transferTo);
+      const target = transferTarget(cfg.transferTo);
+      log.info(`[transfer] REFER -> ${target}`);
+      const ok = await call.transfer(target);
+      log.info(`[transfer] ${ok ? 'accepted' : 'FAILED'}`);
       rec.endReason = ok ? 'transferred' : 'transfer_failed';
-      if (!ok) { busy = false; ai.toolResult(callId, { ok: false, message: 'ההעברה נכשלה. התנצל, שמור את הפרטים ואמור שנחזור אליו.' }); }
+      if (!ok && call.state !== 'ended') { busy = false; ai.say('ההעברה לנציג לא הצליחה. התנצל בקצרה, אמור שנחזור אליו בהקדם, ושמור את הפרטים שלו.'); }
       return;
     }
     if (!['save_details'].includes(name)) ai.toolResult(callId, { ok: false, error: `אין כלי בשם ${name}` });
   });
-  ai.on('closed', why => { if (call.state !== 'ended') { log.warn('[ai] closed during call', why); if (cfg.transferTo) call.transfer(cfg.transferTo); else call.hangup(); } });
+  ai.on('closed', why => { if (call.state !== 'ended') { log.warn('[ai] closed during call', why); if (cfg.transferTo) call.transfer(transferTarget(cfg.transferTo)); else call.hangup(); } });
 
   const limit = setTimeout(() => { rec.endReason = 'time_limit'; call.hangup(); }, cfg.maxCallSec * 1000);
   call.on('ended', async reason => {
@@ -278,6 +281,12 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
 }
 
 // ---- Reminder calls (outgoing) ----
+// Phone numbers go out in the same format as reminder calls; SIP URIs and short extensions stay as they are.
+function transferTarget(t) {
+  const v = String(t || '').trim();
+  return /^sips?:/.test(v) || v.replace(/\D/g, '').length <= 5 ? v : dialString(v);
+}
+
 function dialString(n) {
   const d = String(n || '').replace(/\D/g, '');
   const intl = d.startsWith('972') ? d : d.startsWith('0') ? '972' + d.slice(1) : d;

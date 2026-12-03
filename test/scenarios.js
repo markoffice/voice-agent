@@ -151,7 +151,7 @@ const scenarios = [
     await x.sleep(200); a.ws.send(JSON.stringify({ type: 'response.done' }));
     await x.waitSip(m => m.startsWith('REFER') && x.hdr(m, 'Proxy-Authorization'));
     await x.sleep(300); x.S.sip.send(x.inDialog('BYE', 'tr', c.agentTo, 12)); const h = await x.waitHook(); c.stop();
-    return { pass: referOk && referTo.includes('0501111111') && referUri.includes('asterisk@10.0.0.1') && route.includes('10.0.0.1') && h.endReason === 'transferred', note: `Refer-To=${referTo}, digest ok=${referOk}, endReason=${h.endReason}` };
+    return { pass: referOk && referTo.includes('972501111111') && referUri.includes('asterisk@10.0.0.1') && route.includes('10.0.0.1') && h.endReason === 'transferred', note: `Refer-To=${referTo}, digest ok=${referOk}, endReason=${h.endReason}` };
   }],
   ['Agent ends call itself (end_call) → BYE with Route', {}, async x => {
     await x.registered(); const c = await x.call('ec'); const a = await x.waitAi(); await x.sleep(300);
