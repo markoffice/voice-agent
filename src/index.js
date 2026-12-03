@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-03';
+const VERSION = '2026-12-03b';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
