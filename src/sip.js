@@ -239,7 +239,14 @@ class SipUA extends EventEmitter {
         if (!c) return this._respondRaw(msg, 481, 'Call/Transaction Does Not Exist');
         return msg.body ? c._onReinvite(msg) : c.respond(msg, 200, 'OK', [`Contact: ${this.contact}`]);
       }
-      case 'OPTIONS': case 'NOTIFY': case 'MESSAGE':
+      case 'NOTIFY': { // progress of a transfer we asked for: body is a SIP status line (message/sipfrag)
+        this._respondRaw(msg, 200, 'OK');
+        const code = +((msg.body || '').match(/SIP\/2\.0\s+(\d{3})/) || [])[1];
+        const c = this.calls.get(callId);
+        if (c && code && /refer/i.test(msg.h('event') || '')) c.emit('referStatus', code);
+        return;
+      }
+      case 'OPTIONS': case 'MESSAGE':
         return this._respondRaw(msg, 200, 'OK');
       default:
         return this._respondRaw(msg, 405, 'Method Not Allowed');

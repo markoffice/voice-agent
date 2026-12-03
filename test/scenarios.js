@@ -153,6 +153,32 @@ const scenarios = [
     await x.sleep(300); x.S.sip.send(x.inDialog('BYE', 'tr', c.agentTo, 12)); const h = await x.waitHook(); c.stop();
     return { pass: referOk && referTo.includes('972501111111') && referUri.includes('asterisk@10.0.0.1') && route.includes('10.0.0.1') && h.endReason === 'transferred', note: `Refer-To=${referTo}, digest ok=${referOk}, endReason=${h.endReason}` };
   }],
+  ['Transfer: provider reports the human answered (NOTIFY 200) → agent leaves with BYE', { TRANSFER_TO: '0501111111' }, async x => {
+    await x.registered();
+    x.S.onSip = (raw, ws) => { if (raw.startsWith('REFER')) ws.send(x.resp(raw, 202, 'Accepted')); };
+    const c = await x.call('tn'); const a = await x.waitAi(); await x.sleep(300);
+    a.ws.send(JSON.stringify({ type: 'response.function_call_arguments.done', name: 'transfer_to_human', call_id: 't2', arguments: '{}' }));
+    await x.sleep(200); a.ws.send(JSON.stringify({ type: 'response.done' }));
+    await x.waitSip(m => m.startsWith('REFER')); await x.sleep(200);
+    const frag = 'SIP/2.0 200 OK\r\n';
+    x.S.sip.send(x.inDialog('NOTIFY', 'tn', c.agentTo, 13, 'c1', frag, ['Event: refer', 'Subscription-State: terminated', 'Content-Type: message/sipfrag']));
+    const t0 = Date.now(); const bye = await x.waitSip(m => m.startsWith('BYE')); const dt = Date.now() - t0;
+    x.S.sip.send(x.resp(bye, 200, 'OK')); const h = await x.waitHook(); c.stop();
+    return { pass: dt < 2000 && h.endReason === 'transferred', note: `BYE ${dt} ms after NOTIFY 200, endReason=${h.endReason}` };
+  }],
+  ['Transfer: the human is busy (NOTIFY 486) → agent stays on and tells the caller', { TRANSFER_TO: '0501111111' }, async x => {
+    await x.registered(); const prompts = [];
+    x.S.onSip = (raw, ws) => { if (raw.startsWith('REFER')) ws.send(x.resp(raw, 202, 'Accepted')); };
+    const c = await x.call('tb'); const a = await x.waitAi(); await x.sleep(300);
+    x.S.onAi = (a2, e) => { if (e.type === 'response.create') prompts.push((e.response && e.response.instructions) || ''); };
+    a.ws.send(JSON.stringify({ type: 'response.function_call_arguments.done', name: 'transfer_to_human', call_id: 't3', arguments: '{}' }));
+    await x.sleep(200); a.ws.send(JSON.stringify({ type: 'response.done' }));
+    await x.waitSip(m => m.startsWith('REFER')); await x.sleep(200);
+    x.S.sip.send(x.inDialog('NOTIFY', 'tb', c.agentTo, 13, 'c1', 'SIP/2.0 486 Busy Here\r\n', ['Event: refer', 'Subscription-State: terminated', 'Content-Type: message/sipfrag']));
+    await x.sleep(800); const told = prompts.some(p => p.includes('ההעברה לנציג לא הצליחה'));
+    x.S.sip.send(x.inDialog('BYE', 'tb', c.agentTo, 14)); const h = await x.waitHook(); c.stop();
+    return { pass: told && h.endReason === 'transfer_failed', note: `caller told=${told}, endReason=${h.endReason}` };
+  }],
   ['Agent ends call itself (end_call) → BYE with Route', {}, async x => {
     await x.registered(); const c = await x.call('ec'); const a = await x.waitAi(); await x.sleep(300);
     x.aiSrv.say(a, 25); a.ws.send(JSON.stringify({ type: 'response.function_call_arguments.done', name: 'end_call', call_id: 'e1', arguments: '{}' }));

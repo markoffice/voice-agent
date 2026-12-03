@@ -9,7 +9,7 @@ const { OpenAIRealtime } = require('./ai-openai');
 const { requestJson, makeToolSource, nowInIsrael } = require('./actions');
 const { isOwner, ownerTools, ownerInstructions } = require('./owner');
 
-const VERSION = '2026-12-03d';
+const VERSION = '2026-12-03e';
 const env = (k, d = '') => (process.env[k] ?? d).toString();
 const cfg = {
   yemotLink: env('YEMOT_LINK'),
@@ -256,8 +256,21 @@ async function runSession({ call, media, rec, prepared, answerSdp, started, onEn
       log.info(`[transfer] REFER -> ${target}`);
       const ok = await call.transfer(target);
       log.info(`[transfer] ${ok ? 'accepted' : 'FAILED'}`);
-      rec.endReason = ok ? 'transferred' : 'transfer_failed';
-      if (!ok && call.state !== 'ended') { busy = false; ai.say('ההעברה לנציג לא הצליחה. התנצל בקצרה, אמור שנחזור אליו בהקדם, ושמור את הפרטים שלו.'); }
+      // Accepted only means the provider is trying. Wait for its progress report (NOTIFY) or its BYE:
+      // 2xx = the caller is connected to the human, so we leave; 3xx-6xx = the human didn't take it.
+      let code = 0;
+      if (ok) code = await new Promise(r => {
+        if (call.state === 'ended') return r(200);
+        const t = setTimeout(() => r(200), 45000); // no report: assume the provider took over
+        const done = c => { if (c < 200) return; clearTimeout(t); call.off('referStatus', done); call.off('ended', onEnd); r(c); };
+        const onEnd = () => done(200);
+        call.on('referStatus', done); call.once('ended', onEnd);
+      });
+      const moved = ok && code < 300;
+      log.info(`[transfer] result ${ok ? code : 'refused'}`);
+      rec.endReason = moved ? 'transferred' : 'transfer_failed';
+      if (moved) { if (call.state !== 'ended') call.hangup(); return; }
+      if (call.state !== 'ended') { busy = false; ai.say('ההעברה לנציג לא הצליחה. התנצל בקצרה, אמור שנחזור אליו בהקדם, ושמור את הפרטים שלו.'); }
       return;
     }
     if (!['save_details'].includes(name)) ai.toolResult(callId, { ok: false, error: `אין כלי בשם ${name}` });
